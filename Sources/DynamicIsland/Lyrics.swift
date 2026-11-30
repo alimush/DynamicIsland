@@ -414,8 +414,171 @@ final class LyricsStore: ObservableObject {
         if let b = best, let ok = accept(b.entry) {
             return (ok.lrc, ok.scale, ok.title, ok.artist)
         }
+        // ٣) احتياط: البحث باسم الفنان (وبالاسم العربي من iTunes لو موجود) + طول الأغنية بالضبط
+        if duration > 0, let found = await artistFallback(info, duration: duration), let ok = accept(found) {
+            diag("lyrics: matched by fallback")
+            return ok
+        }
         diag("lyrics: no matching version (\(total) results, \(queries.count) queries)")
         return nil
+    }
+
+    /// لما الاسم ما يتطابق (مثلاً عنوان يوتيوب بحروف إنكليزية والموقع كاتبه بالعربي):
+    /// نبحث بأسماء الفنان، ونقبل بس الأغنية اللي طولها نفس الفيديو بالضبط ومعها دليل ثاني (الفنان أو تشابه لفظ الاسم).
+    private static func artistFallback(_ info: TitleInfo, duration: Double) async -> Entry? {
+        let latinOnly = !(info.allWords + info.artist).contains(where: { TextLayout.isRTL(String($0)) })
+        let catalog = latinOnly ? await arabicNames(info) : (titles: [String](), artists: [String]())
+        let myArtist = Set(tokens(info.artist))
+        let artistSkel = skeleton(info.artist)
+        let hay = Set(tokens(info.allWords + " " + info.query))
+        func artistMatches(_ name: String) -> Bool {
+            let w = Set(tokens(name))
+            return !w.isDisjoint(with: hay) || !w.isDisjoint(with: myArtist)
+                || similarity(skeleton(name), artistSkel) >= 0.7
+                || catalog.artists.contains { normalize($0) == normalize(name) }
+        }
+        func fits(_ e: Entry) -> Bool {
+            guard let lrc = e.syncedLyrics, !lrc.isEmpty else { return false }
+            return timeScale(playing: duration, lyrics: e.duration, tempo: info.tempo) != nil
+        }
+
+        // أ) الاسم العربي للأغنية (من Deezer / iTunes) → نبحث بيه بالموقع
+        for name in catalog.titles.prefix(3) {
+            let want = Set(tokens(normalize(name)))
+            guard !want.isEmpty else { continue }
+            for q in [name + " " + (catalog.artists.first ?? ""), name] {
+                guard let results = await get("search", [URLQueryItem(name: "q", value: q.trimmingCharacters(in: .whitespaces))],
+                                              as: [Entry].self) else { continue }
+                let hits = results.filter { e in
+                    let have = Set(tokens(normalize(cleanName(e.trackName ?? "", artist: e.artistName ?? ""))))
+                    let overlap = Double(want.intersection(have).count) / Double(want.count)
+                    return fits(e) && overlap >= 0.6 && artistMatches(e.artistName ?? "")
+                }
+                if let best = hits.min(by: { abs(($0.duration ?? 0) - duration) < abs(($1.duration ?? 0) - duration) }) {
+                    diag("lyrics: found by Arabic title from catalog")
+                    return best
+                }
+            }
+        }
+
+        // ب) باسم الفنان بس (أول ٢٠ أغنية له) + الطول بالضبط — وبدون غموض
+        guard info.tempo == 0 else { return nil }
+        var queries: [String] = []
+        for q in catalog.artists + [info.artist] where !q.isEmpty && !queries.contains(q) { queries.append(q) }
+        let mySkeleton = skeleton(info.track)
+        var pool: [(e: Entry, gap: Double, named: Bool)] = []
+        var seen = Set<String>()
+        for q in queries.prefix(3) {
+            guard let results = await get("search", [URLQueryItem(name: "q", value: q)], as: [Entry].self) else { continue }
+            for e in results where fits(e) {
+                let gap = abs((e.duration ?? 0) - duration)
+                guard gap <= 2, artistMatches(e.artistName ?? ""),
+                      seen.insert("\(normalize(e.trackName ?? ""))|\(Int(e.duration ?? 0))").inserted else { continue }
+                let sim = similarity(skeleton(cleanName(e.trackName ?? "", artist: e.artistName ?? "")), mySkeleton)
+                pool.append((e, gap, sim >= 0.6))
+            }
+        }
+        pool.sort { a, b in a.named != b.named ? a.named : a.gap < b.gap }
+        guard let best = pool.first else { return nil }
+        if !best.named, pool.dropFirst().contains(where: { normalize($0.e.trackName ?? "") != normalize(best.e.trackName ?? "") && $0.gap - best.gap < 0.6 }) {
+            diag("lyrics: artist fallback ambiguous")
+            return nil
+        }
+        return best.e
+    }
+
+    /// Deezer و iTunes أحياناً يكتبون الاسم العربي جنب الإنكليزي ("زيديني عشقا Zidini 'ishqan").
+    /// نرسل بس اسم الأغنية والفنان (ما يطلع أي شي شخصي).
+    private static func arabicNames(_ info: TitleInfo) async -> (titles: [String], artists: [String]) {
+        var titles: [String] = [], artists: [String] = []
+        let artistSkel = skeleton(info.artist)
+        let trackSkel = skeleton(info.track)
+        func arabicPart(_ s: String) -> String {
+            let noBrackets = s.replacingOccurrences(of: #"\s*[\(\[].*?[\)\]]"#, with: "", options: .regularExpression)
+            return noBrackets.split(whereSeparator: { $0 == " " || $0 == "-" || $0 == "|" })
+                .filter { TextLayout.isRTL(String($0)) }.joined(separator: " ")
+                // بدون تشكيل (عشقاً → عشقا) — الموقع يبحث بالحروف بالضبط
+                .replacingOccurrences(of: "[\u{064B}-\u{0652}\u{0670}\u{0640}]", with: "", options: .regularExpression)
+        }
+        func consider(track: String, artist: String) {
+            let latin = track.split(separator: " ").filter { !TextLayout.isRTL(String($0)) }.joined(separator: " ")
+            let artistOK = similarity(skeleton(artist), artistSkel) >= 0.7 || !Set(tokens(artist)).isDisjoint(with: Set(tokens(info.artist)))
+            let titleOK = similarity(skeleton(latin), trackSkel) >= 0.6 || similarity(skeleton(arabicPart(track)), trackSkel) >= 0.6
+            guard artistOK, titleOK else { return }
+            let t = arabicPart(track)
+            if !t.isEmpty, !titles.contains(t) { titles.append(t) }
+            let a = arabicPart(artist)
+            if !a.isEmpty, !artists.contains(a) { artists.append(a) }
+        }
+        func fetchJSON(_ base: String, _ items: [URLQueryItem]) async -> [String: Any]? {
+            var c = URLComponents(string: base)
+            c?.queryItems = items
+            guard let u = c?.url, let (data, _) = try? await URLSession.shared.data(for: URLRequest(url: u, timeoutInterval: 8)) else { return nil }
+            return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        }
+        let firstWord = info.track.split(separator: " ").first.map(String.init) ?? ""
+        let terms = [info.artist + " " + info.track, info.artist + " " + firstWord]
+        for term in terms where titles.isEmpty {
+            if let root = await fetchJSON("https://api.deezer.com/search", [URLQueryItem(name: "q", value: term)]),
+               let data = root["data"] as? [[String: Any]] {
+                for r in data.prefix(10) {
+                    consider(track: r["title"] as? String ?? "", artist: (r["artist"] as? [String: Any])?["name"] as? String ?? "")
+                }
+            }
+            guard titles.isEmpty else { break }
+            for country in ["sa", "iq"] where titles.isEmpty {
+                if let root = await fetchJSON("https://itunes.apple.com/search", [
+                    URLQueryItem(name: "term", value: term), URLQueryItem(name: "entity", value: "song"),
+                    URLQueryItem(name: "limit", value: "10"), URLQueryItem(name: "country", value: country)]),
+                   let results = root["results"] as? [[String: Any]] {
+                    for r in results { consider(track: r["trackName"] as? String ?? "", artist: r["artistName"] as? String ?? "") }
+                }
+            }
+        }
+        if !titles.isEmpty { diag("lyrics: catalog Arabic names \(titles.count)") }
+        return (titles, artists)
+    }
+
+    /// "هيكل" اللفظ: نحول العربي والعربيزي (٣، ٧…) لنفس الحروف الساكنة بدون حركات — حتى نقارن اسم بخطين مختلفين
+    static func skeleton(_ s: String) -> String {
+        let arabic: [Character: String] = [
+            "ب": "b", "ت": "t", "ث": "t", "ج": "j", "ح": "h", "خ": "k", "د": "d", "ذ": "d", "ر": "r", "ز": "z",
+            "س": "s", "ش": "s", "ص": "s", "ض": "d", "ط": "t", "ظ": "z", "ع": "", "غ": "g", "ف": "f", "ق": "k",
+            "ك": "k", "ل": "l", "م": "m", "ن": "n", "ه": "h", "ة": "", "و": "", "ي": "", "ى": "", "ا": "", "أ": "",
+            "إ": "", "آ": "", "ء": "", "ئ": "", "ؤ": "", "گ": "g", "چ": "j", "پ": "b", "ڤ": "f",
+        ]
+        let latin: [Character: String] = [
+            "b": "b", "p": "b", "t": "t", "j": "j", "g": "g", "h": "h", "k": "k", "q": "k", "c": "k", "x": "k",
+            "d": "d", "r": "r", "z": "z", "s": "s", "f": "f", "v": "f", "l": "l", "m": "m", "n": "n",
+            "7": "h", "5": "k", "6": "t", "9": "s", "8": "g",
+        ]
+        let folded = s.lowercased().folding(options: .diacriticInsensitive, locale: nil)
+            .replacingOccurrences(of: "sh", with: "s").replacingOccurrences(of: "kh", with: "k")
+            .replacingOccurrences(of: "th", with: "t").replacingOccurrences(of: "dh", with: "d")
+            .replacingOccurrences(of: "gh", with: "g").replacingOccurrences(of: "ch", with: "j")
+        var out = ""
+        for ch in folded {
+            if let m = arabic[ch] ?? latin[ch] { out += m }
+        }
+        // "ال" بالعربي → "l"، وبالإنكليزي "al/el" → "l" (نفس الشي)
+        var collapsed = ""
+        for ch in out where collapsed.last != ch { collapsed.append(ch) }   // حروف مكررة (شدة/دبل) = وحدة
+        return collapsed
+    }
+
+    /// تشابه بين ٠ و ١ (مسافة التعديل)
+    static func similarity(_ a: String, _ b: String) -> Double {
+        let x = Array(a), y = Array(b)
+        guard !x.isEmpty, !y.isEmpty else { return 0 }
+        var prev = Array(0...y.count)
+        for i in 1...x.count {
+            var cur = [i] + [Int](repeating: 0, count: y.count)
+            for j in 1...y.count {
+                cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (x[i - 1] == y[j - 1] ? 0 : 1))
+            }
+            prev = cur
+        }
+        return 1 - Double(prev[y.count]) / Double(max(x.count, y.count))
     }
 
     /// كلمات (بدون الكلمات الزايدة والقصيرة) للمطابقة
