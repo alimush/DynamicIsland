@@ -302,8 +302,7 @@ final class NowPlayingScreen {
     func toggleTranslation() {
         model.translate.toggle()
         if !model.translate { model.flash("Translation off") }
-        else if lyrics.isArabic { model.flash("Already in Arabic") }
-        else { model.flash(lyrics.translations.isEmpty ? "Translating…" : "Translation on") }
+        else { model.flash(lyrics.translations.isEmpty ? (lyrics.isArabic ? "Translating to English…" : "Translating to Arabic…") : "Translation on") }
     }
 
     /// بطاقة مشاركة من سطر (أو السطر الحالي) — تنسخ للحافظة
@@ -626,7 +625,7 @@ struct NowPlayingView: View {
             if lyrics.hasLyrics {
                 IslandIconButton(symbol: model.translate ? "character.bubble.fill" : "character.bubble", size: 30, iconSize: 12,
                                  hoverFill: model.translate ? Color.blue.opacity(0.7) : Theme.fillHover,
-                                 help: "Arabic translation  (T)") { onTranslate() }
+                                 help: "Translation  (T)") { onTranslate() }
                 IslandIconButton(symbol: "square.and.arrow.up", size: 30, iconSize: 12, help: "Copy a card of this line  (S)") { onShare(nil) }
             }
             IslandIconButton(symbol: "paintpalette.fill", size: 30, iconSize: 12, help: "Theme: \(model.theme.title)  (M)") {
@@ -731,8 +730,7 @@ struct NowPlayingView: View {
     private func onTranslate() {
         model.translate.toggle()
         if !model.translate { model.flash("Translation off") }
-        else if lyrics.isArabic { model.flash("Already in Arabic") }
-        else { model.flash(lyrics.translations.isEmpty ? "Translating…" : "Translation on") }
+        else { model.flash(lyrics.translations.isEmpty ? (lyrics.isArabic ? "Translating to English…" : "Translating to Arabic…") : "Translation on") }
     }
 
     /// معاينة بطاقة المشاركة (انسخت للحافظة)

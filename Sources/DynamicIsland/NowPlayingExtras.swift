@@ -38,10 +38,13 @@ struct LyricsTranslator: ViewModifier {
             guard enabled, lyrics.hasLyrics, lyrics.translations.isEmpty else { return }
             let sample = lyrics.lines.prefix(40).map(\.text).joined(separator: "\n")
             let lang = NLLanguageRecognizer.dominantLanguage(for: sample)
-            if lyrics.isArabic || lang == .arabic { lyrics.markTranslation(.notNeeded); return }
+            // الأغاني العربية تترجم للإنكليزي، والباقي (إسباني، إنكليزي…) للعربي
+            let arabicSong = lyrics.isArabic || lang == .arabic
+            let target = arabicSong ? "en" : "ar"
+            if lang?.rawValue == target { lyrics.markTranslation(.notNeeded); return }
             lyrics.markTranslation(.working)
             let source = lang.map { Locale.Language(identifier: $0.rawValue) }
-            let new = TranslationSession.Configuration(source: source, target: Locale.Language(identifier: "ar"))
+            let new = TranslationSession.Configuration(source: source, target: Locale.Language(identifier: target))
             if config == new { config?.invalidate() } else { config = new }
         }
 

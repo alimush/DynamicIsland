@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import SwiftUI
+import Speech
 
 /// إعدادات الميزات (تنحفظ بـ UserDefaults).
 enum Feature: String, CaseIterable {
@@ -181,7 +182,7 @@ final class SettingsWindow {
 
     static func show() {
         if window == nil {
-            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 1040),
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 1090),
                              styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
             w.titlebarAppearsTransparent = true
             w.titleVisibility = .hidden
@@ -307,7 +308,7 @@ struct SettingsView: View {
                 .padding(.bottom, 18)
             }
         }
-        .frame(width: 460, height: 1040)
+        .frame(width: 460, height: 1090)
         .environment(\.layoutDirection, .leftToRight)
     }
 
@@ -349,8 +350,11 @@ struct SettingsView: View {
                 .pickerStyle(.segmented).labelsHidden().frame(width: 190)
             }
             Divider().padding(.leading, 56)
-            row(symbol: "character.bubble.fill", tint: .blue, title: "Arabic translation",
-                detail: "Under each line, translated on your Mac", isOn: $np.translate)
+            row(symbol: "character.bubble.fill", tint: .blue, title: "Translation",
+                detail: "Under each line, on your Mac — to Arabic (Arabic songs: to English)", isOn: $np.translate)
+                .padding(.horizontal, 12).padding(.vertical, 9)
+            Divider().padding(.leading, 56)
+            SyncLanguagesRow()
                 .padding(.horizontal, 12).padding(.vertical, 9)
             Divider().padding(.leading, 56)
             row(symbol: "square.on.square.dashed", tint: .cyan, title: "Cover reflection",
@@ -416,5 +420,76 @@ struct SettingsView: View {
             Spacer(minLength: 8)
             Toggle("", isOn: isOn).toggleStyle(.switch).labelsHidden().tint(tint)
         }
+    }
+}
+
+// MARK: - لغات المزامنة بالسمع
+
+/// حالة موديلات التفريغ على الجهاز (إنكليزي / إسباني) — والتنزيل يصير بس لما تضغط الزر
+struct SyncLanguagesRow: View {
+    @State private var english = "…"
+    @State private var spanish = "…"
+    @State private var downloading = false
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "waveform.badge.magnifyingglass")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 30, height: 30)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.green.gradient))
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Auto-sync languages").font(.system(size: 13, weight: .semibold))
+                Text("English: \(english) · Spanish: \(spanish) · Arabic: rhythm-based")
+                    .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
+            }
+            Spacer(minLength: 8)
+            if spanish == "Not downloaded" && !downloading && !Snapshotter.active {
+                Button("Download Spanish") { Task { await download("es-ES") } }
+                    .controlSize(.small)
+                    .help("Downloads Apple's on-device Spanish speech model so Spanish songs sync themselves")
+            } else if downloading {
+                ProgressView().controlSize(.small)
+            }
+        }
+        .task {
+            guard !Snapshotter.active else { return }
+            await refresh()
+        }
+    }
+
+    private func refresh() async {
+        english = await Self.status("en-US")
+        spanish = await Self.status("es-ES")
+    }
+
+    static func status(_ id: String) async -> String {
+        guard #available(macOS 26.0, *) else { return "Needs macOS 26" }
+        guard let loc = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: id)) else { return "Not supported" }
+        let onDisk = await SpeechTranscriber.installedLocales.contains { $0.identifier == loc.identifier }
+        let module = SpeechTranscriber(locale: loc, preset: .transcription)
+        switch await AssetInventory.status(forModules: [module]) {
+        case .installed: return "Ready"
+        case .downloading: return "Downloading…"
+        case .unsupported: return "Not supported"
+        default: return onDisk ? "Ready" : "Not downloaded"
+        }
+    }
+
+    private func download(_ id: String) async {
+        guard #available(macOS 26.0, *),
+              let loc = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: id)) else { return }
+        downloading = true
+        defer { downloading = false }
+        let module = SpeechTranscriber(locale: loc, preset: .transcription)
+        do {
+            if let req = try await AssetInventory.assetInstallationRequest(supporting: [module]) {
+                try await req.downloadAndInstall()
+            }
+            diag("listen: downloaded speech model \(loc.identifier)")
+        } catch {
+            diag("listen: model download failed \(error.localizedDescription)")
+        }
+        await refresh()
     }
 }

@@ -224,14 +224,25 @@ final class LyricsStore: ObservableObject {
         var tempo: Int
         /// "الأغنية - الفنان" محتمل (يوتيوب) — نجرب الترتيبين
         var swappable: Bool
+        /// عناوين بديلة للبحث (الجزء العربي لحاله، الجزء اللاتيني لحاله…)
+        var alternates: [String] = []
+        /// كل كلمات العنوان الأصلي بعد التنظيف (لمطابقة النتائج)
+        var allWords: String = ""
     }
+
+    /// كلمات زايدة بعناوين يوتيوب (إنكليزي / إسباني / عربي)
+    static let junk = #"official\s+(music\s+)?video|official\s+audio|official\s+lyric\s+video|lyric\s+video|lyrics?|visuali[sz]er|audio|hd|4k|video\s+oficial|audio\s+oficial|videoclip|v[ií]deo\s+lyric|con\s+letra|letra|oficial|فيديو\s*كليب|كليب|حصري[اًا]*|حصريا|مع\s+الكلمات|بالكلمات|النسخة\s+الأصلية|official"#
 
     static func analyze(title: String, artist: String, fromBrowser: Bool) -> TitleInfo {
         let slower = title.range(of: #"slowed|daycore"#, options: [.regularExpression, .caseInsensitive]) != nil
         let faster = title.range(of: #"sped\s*up|speed\s*up|nightcore"#, options: [.regularExpression, .caseInsensitive]) != nil
         let tempo = slower ? 1 : (faster ? -1 : 0)
         var t = title, a = artist
-        t = t.replacingOccurrences(of: #"\s*[\(\[【][^\)\]】]*[\)\]】]"#, with: "", options: .regularExpression)
+        t = t.replacingOccurrences(of: #"\s*[\(\[【「][^\)\]】」]*[\)\]】」]"#, with: "", options: .regularExpression)
+        // كلمات زايدة برّا الأقواس
+        t = t.replacingOccurrences(of: "(?i)(^|\\s)(" + junk + ")(?=\\s|$|[-–—|])", with: " ", options: .regularExpression)
+        // نحتفظ بالعنوان كامل (بالخطين) للبحث البديل والمطابقة
+        let full = t.replacingOccurrences(of: #"\s*(\||//).*$"#, with: "", options: .regularExpression)
         if let r = t.range(of: #"\s*(\||//).*$"#, options: .regularExpression) { t.removeSubrange(r) }
         // كلمات slowed/reverb اللي برّا الأقواس
         t = t.replacingOccurrences(of: #"\s*[-–—]?\s*(super\s+)?(slowed|sped\s*up|speed\s*up|nightcore|daycore)(\s*(\+|&|and)\s*reverb)?.*$"#,
@@ -260,12 +271,26 @@ final class LyricsStore: ObservableObject {
         }
         t = t.trimmingCharacters(in: .whitespacesAndNewlines)
         a = a.trimmingCharacters(in: .whitespacesAndNewlines)
-        return TitleInfo(track: t, artist: a, query: "\(a) \(t)".trimmingCharacters(in: .whitespaces),
-                         tempo: tempo, swappable: swappable)
+        // عنوان بخطين (لاتيني + عربي): كل جزء بحث لحاله
+        var alternates: [String] = []
+        let words = full.split(whereSeparator: { $0 == " " || $0 == "-" || $0 == "–" || $0 == "—" }).map(String.init)
+            .filter { $0.contains(where: \.isLetter) }
+        let arabic = words.filter { TextLayout.isRTL($0) }.joined(separator: " ")
+        let latin = words.filter { !TextLayout.isRTL($0) }.joined(separator: " ")
+        if !arabic.isEmpty, !latin.isEmpty { alternates = [arabic, latin] }
+        if !t.isEmpty { alternates.append(t) }
+        var info = TitleInfo(track: t, artist: a, query: "\(a) \(t)".trimmingCharacters(in: .whitespaces),
+                             tempo: tempo, swappable: swappable)
+        info.alternates = alternates
+        info.allWords = "\(artist) \(full)"
+        return info
     }
 
     static func normalize(_ s: String) -> String {
         s.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
+            // العربي: ى/ي و ة/ه و ؤ/و و ئ/ي نفس الشي بالمطابقة
+            .replacingOccurrences(of: "ى", with: "ي").replacingOccurrences(of: "ة", with: "ه")
+            .replacingOccurrences(of: "ؤ", with: "و").replacingOccurrences(of: "ئ", with: "ي")
             .replacingOccurrences(of: #"[^\p{L}\p{N} ]"#, with: " ", options: .regularExpression)
             .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespaces)
@@ -307,7 +332,9 @@ final class LyricsStore: ObservableObject {
             guard let s = e.syncedLyrics, !s.isEmpty,
                   let scale = timeScale(playing: duration, lyrics: e.duration, tempo: info.tempo) else { return nil }
             diag("lyrics: matched (scale \(String(format: "%.3f", scale)), \(Int(e.duration ?? 0))s vs \(Int(duration))s)")
-            return (s, scale, e.trackName ?? info.track, e.artistName ?? info.artist)
+            let clean = cleanName(e.trackName ?? "", artist: e.artistName ?? "")
+            return (s, scale, clean.isEmpty ? info.track : clean,
+                    (e.artistName ?? info.artist).replacingOccurrences(of: "\u{FEFF}", with: ""))
         }
 
         // ٠) نسخ slowed / sped up: الموقع عنده كلمات موقّتة لنسخ كثيرة منها نفسها —
@@ -351,28 +378,75 @@ final class LyricsStore: ObservableObject {
             if let e = await get("get", items, as: Entry.self), let ok = accept(e) { return ok }
         }
 
-        // ٢) بحث بالعنوان كامل، ونختار اللي اسمه موجود فعلاً بالعنوان
-        guard let results = await get("search", [URLQueryItem(name: "q", value: info.query)], as: [Entry].self) else {
-            diag("lyrics: search failed")
-            return nil
-        }
-        let hay = normalize(info.query)
-        let ranked = results
-            .filter { !($0.syncedLyrics ?? "").isEmpty }
-            .compactMap { e -> (Entry, Int, Double)? in
-                let name = normalize(e.trackName ?? "")
-                guard !name.isEmpty, hay.contains(name) else { return nil }
-                let artistFirst = normalize(e.artistName ?? "").split(separator: " ").first.map(String.init) ?? ""
-                let score = (artistFirst.isEmpty || hay.contains(artistFirst)) ? 2 : 1
-                guard let scale = timeScale(playing: duration, lyrics: e.duration, tempo: info.tempo) else { return nil }
+        // ٢) بحث — بأكثر من صيغة (العنوان كامل، الجزء العربي، الجزء اللاتيني، اسم الأغنية لحاله)
+        var queries: [String] = []
+        for q in [info.query] + info.alternates where !q.isEmpty && !queries.contains(q) { queries.append(q) }
+        let hay = Set(tokens(info.allWords + " " + info.query))
+        let myArtist = Set(tokens(info.artist))
+        var seen = Set<String>()
+        var best: (entry: Entry, score: Double, gap: Double)?
+        var total = 0
+        for q in queries.prefix(4) {
+            guard let results = await get("search", [URLQueryItem(name: "q", value: q)], as: [Entry].self) else { continue }
+            total += results.count
+            for e in results {
+                guard let lrc = e.syncedLyrics, !lrc.isEmpty else { continue }
+                let id = "\(e.trackName ?? "")|\(e.artistName ?? "")|\(Int(e.duration ?? 0))"
+                guard seen.insert(id).inserted else { continue }
+                // كلمات اسم الأغنية بالموقع (بدون اسم الفنان والكلمات الزايدة) — لازم أغلبها موجود بعنواننا
+                let artistWords = Set(tokens(e.artistName ?? ""))
+                let core = tokens(cleanName(e.trackName ?? "", artist: e.artistName ?? "")).filter { !artistWords.contains($0) }
+                guard !core.isEmpty else { continue }
+                var titleScore = Double(core.filter { hay.contains($0) }.count) / Double(core.count)
+                let artistOK = !artistWords.isDisjoint(with: hay) || !artistWords.isDisjoint(with: myArtist)
+                // اسم الأغنية بخط ثاني (عربي ↔ لاتيني) ما يتطابق حرفياً — نقبله لو الفنان نفسه والطول نفسه بالضبط
+                if titleScore < 0.6, artistOK, info.tempo == 0, let d = e.duration, abs(d - duration) <= 3 { titleScore = 0.6 }
+                guard titleScore >= 0.6, artistOK || titleScore >= 0.99 else { continue }
+                guard let scale = timeScale(playing: duration, lyrics: e.duration, tempo: info.tempo) else { continue }
                 // نفضّل النسبة الطبيعية: slowed ≈ ١.١٥، sped up ≈ ٠.٨٥
                 let ideal = info.tempo == 1 ? 1.15 : (info.tempo == -1 ? 0.85 : 1)
-                return (e, score, abs(scale - ideal))
+                let score = titleScore * 2 + (artistOK ? 1 : 0)
+                let gap = abs(scale - ideal)
+                if best == nil || score > best!.score || (score == best!.score && gap < best!.gap) { best = (e, score, gap) }
             }
-            .sorted { $0.1 != $1.1 ? $0.1 > $1.1 : $0.2 < $1.2 }
-        if let best = ranked.first, let ok = accept(best.0) { return ok }
-        diag("lyrics: no matching version (\(results.count) results)")
+            if let b = best, b.score >= 2.9 { break }   // لقينا مطابقة واثقة — ما نحتاج بحث ثاني
+        }
+        if let b = best, let ok = accept(b.entry) {
+            return (ok.lrc, ok.scale, ok.title, ok.artist)
+        }
+        diag("lyrics: no matching version (\(total) results, \(queries.count) queries)")
         return nil
+    }
+
+    /// كلمات (بدون الكلمات الزايدة والقصيرة) للمطابقة
+    static func tokens(_ s: String) -> [String] {
+        normalize(s).split(separator: " ").map(String.init)
+            .filter { $0.count >= 2 && !["official", "audio", "video", "lyrics", "lyric", "paused", "oficial", "letra",
+                                         "remastered", "version", "remix", "feat", "ft", "the"].contains($0) }
+    }
+
+    /// اسم الأغنية من الموقع بشكل نظيف: بدون أقواس، بدون اسم الفنان، وبخط واحد
+    static func cleanName(_ name: String, artist: String = "") -> String {
+        let n = name.replacingOccurrences(of: "\u{FEFF}", with: "")
+            .replacingOccurrences(of: #"\s*[\(\[【][^\)\]】]*[\)\]】]"#, with: "", options: .regularExpression)
+        let artistWords = Set(tokens(artist))
+        // نقسم على " - " ونشيل الأجزاء اللي هي اسم الفنان بس
+        var parts = n.components(separatedBy: " - ").flatMap { $0.components(separatedBy: " – ") }
+            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { $0.contains(where: \.isLetter) }
+        let notArtist = parts.filter { p in
+            let t = Set(tokens(p))
+            return t.isEmpty || !t.isSubset(of: artistWords)
+        }
+        if !notArtist.isEmpty { parts = notArtist }
+        guard var first = parts.first else { return n.trimmingCharacters(in: .whitespacesAndNewlines) }
+        // جزء بخطين ("El Bosla Da3et مروان موسى") → نخلي خط أول كلمة بس
+        let ws = first.split(separator: " ")
+        if let lead = ws.first(where: { $0.contains(where: \.isLetter) }) {
+            let rtl = TextLayout.isRTL(String(lead))
+            let keep = ws.prefix { !$0.contains(where: \.isLetter) || TextLayout.isRTL(String($0)) == rtl }
+            if !keep.isEmpty { first = keep.joined(separator: " ") }
+        }
+        return first.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// صيغة LRC: [mm:ss.xx] النص — والوقت يتضرب بالمقياس (للنسخ البطيئة/السريعة)

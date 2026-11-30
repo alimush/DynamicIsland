@@ -194,6 +194,21 @@ enum Snapshotter {
         case "music": vm.musicActive = true
         case "music-hover": vm.musicActive = true; vm.setHovering(true)
         case "intro": vm.musicActive = true; vm.showTransient(.nowPlaying, duration: 3600)
+        case "lyricsearch":
+            // (تطوير) يجرب البحث عن كلمات لعناوين: "العنوان@@القناة@@المدة" مفصولة بـ ;;
+            let items = (ProcessInfo.processInfo.environment["TITLES"] ?? "").components(separatedBy: ";;").filter { !$0.isEmpty }
+            Task { @MainActor in
+                for item in items {
+                    let p = item.components(separatedBy: "@@")
+                    guard p.count == 3, let d = Double(p[2]) else { continue }
+                    let info = LyricsStore.analyze(title: p[0], artist: p[1], fromBrowser: true)
+                    let store = LyricsStore()
+                    store.load(title: p[0], artist: p[1], album: "", duration: d, fromBrowser: true)
+                    for _ in 0..<60 where store.status == .loading { try? await Task.sleep(nanoseconds: 250_000_000) }
+                    print("• \(p[0])\n   parsed: track=\"\(info.track)\" artist=\"\(info.artist)\" alt=\(info.alternates)\n   → \(store.status) \(store.lines.count) lines | \"\(store.displayTitle)\" — \(store.displayArtist)")
+                }
+                exit(0)
+            }
         case "align":
             // يعيد تشغيل تسجيل خصائص صوت (CSV) على محلل التزامن — للتأكد إنه يعطي نفس نتيجة التحليل
             let env = ProcessInfo.processInfo.environment
@@ -243,7 +258,8 @@ enum Snapshotter {
                 NSBezierPath(rect: NSRect(x: 0, y: 0, width: 600, height: 150)).fill()
                 return true
             }
-            fake.preview(title: "Careless Whisper", artist: "George Michael", duration: 300, elapsed: 31.5,
+            let startAt = Double(ProcessInfo.processInfo.environment["BENCH_ELAPSED"] ?? "") ?? 31.5
+            fake.preview(title: "Careless Whisper", artist: "George Michael", duration: 300, elapsed: startAt,
                          color: Color(red: 0.8, green: 0.1, blue: 0.1), artwork: cover)
             let lyr = LyricsStore()
             if !parts2.contains("nolyrics") {
@@ -260,7 +276,34 @@ enum Snapshotter {
                 [01:03.00] I know you're not a fool
                 """)
             }
-            if parts2.contains("tr") {
+            // (تجربة) أغنية عربية أو إسبانية بأسطر مكتوبة للتجربة (مو كلمات أغنية حقيقية)
+            if parts2.contains("ar") || parts2.contains("es") {
+                let ar = parts2.contains("ar")
+                lyr.preview(title: ar ? "ليلة صيف" : "Noche de Verano", artist: ar ? "فنان تجريبي" : "Artista de Prueba", lrc: ar ? """
+                [00:16.00] صوت البحر يغني
+                [00:21.00]
+                [00:27.60] هذي الليلة حلوة والنجوم تضوي فوقنا
+                [00:33.40] امشي وياي على الرمل لين يطلع الصبح
+                [00:40.40] كل شي يصير أجمل من تضحك عيونك
+                [00:46.40] والقمر يسمعنا ويكتب حكايتنا
+                """ : """
+                [00:16.00] Canta el mar
+                [00:21.00]
+                [00:27.60] Esta noche brilla la ciudad entera
+                [00:33.40] Camina conmigo hasta que salga el sol
+                [00:40.40] Todo es más bonito cuando ríes
+                [00:46.40] Y la luna escucha nuestra historia
+                """)
+                if parts2.contains("tr") {
+                    NowPlayingModel.shared.translate = true
+                    lyr.setTranslations(ar ? ["The sea's voice is singing", "", "This night is sweet and the stars shine above us",
+                                              "Walk with me on the sand until morning comes",
+                                              "Everything gets prettier when your eyes smile", "And the moon listens and writes our story"]
+                                           : ["البحر يغني", "", "الليلة تلمع المدينة كلها", "امشِ معي حتى تشرق الشمس",
+                                              "كل شيء أجمل عندما تضحك", "والقمر يسمع قصتنا"],
+                                        forKey: lyr.translationKey)
+                } else { NowPlayingModel.shared.translate = false }
+            } else if parts2.contains("tr") {
                 UserDefaults.standard.set(true, forKey: "np.translate")
                 NowPlayingModel.shared.translate = true
                 lyr.setTranslations(["أوه أوه", "", "أشعر بعدم اليقين", "وأنا آخذ يدك وأقودك إلى حلبة الرقص",

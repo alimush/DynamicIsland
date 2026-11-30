@@ -136,9 +136,14 @@ final class LyricsCanvasNSView: NSView, GrooveReceiver {
     private var flowLines: [Int: FlowLine] = [:]
     private var scheduledLine: Int?
     private var hover: Int?
-    private let dots = CALayer()
+    /// الفاصل الموسيقي (لما المغني يسكت)
+    private let interlude = InterludeLayer()
+    private var interludeShown = false
+    private var interludeKey = ""
     // الأنماط اللي تعرض سطر واحد (Kinetic / Constellation / Minimal)
     private var block: CALayer?
+    /// المساحة اللي تنرسم بيها الكلمات (تصغر من تحت لما تكون الترجمة شغالة)
+    private var area = CGRect.zero
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -149,27 +154,6 @@ final class LyricsCanvasNSView: NSView, GrooveReceiver {
         fadeMask.locations = [0, 0.16, 0.8, 1]
         fadeMask.startPoint = CGPoint(x: 0.5, y: 0)
         fadeMask.endPoint = CGPoint(x: 0.5, y: 1)
-        for i in 0..<3 {
-            let d = CALayer()
-            d.backgroundColor = NSColor.white.cgColor
-            d.bounds = CGRect(x: 0, y: 0, width: 9, height: 9)
-            d.cornerRadius = 4.5
-            d.position = CGPoint(x: 6 + CGFloat(i) * 17, y: 6)
-            let a = CABasicAnimation(keyPath: "transform.scale")
-            a.fromValue = 0.6; a.toValue = 1.15
-            a.duration = 0.75; a.autoreverses = true; a.repeatCount = .infinity
-            a.timeOffset = Double(i) * 0.28
-            a.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            d.add(a, forKey: "breathe")
-            let o = CABasicAnimation(keyPath: "opacity")
-            o.fromValue = 0.35; o.toValue = 1
-            o.duration = 0.75; o.autoreverses = true; o.repeatCount = .infinity
-            o.timeOffset = Double(i) * 0.28
-            d.add(o, forKey: "fade")
-            dots.addSublayer(d)
-        }
-        dots.bounds = CGRect(x: 0, y: 0, width: 46, height: 12)
-        dots.opacity = 0
         voiceGlow.shadowOffset = .zero
         voiceGlow.shadowRadius = 34
         voiceGlow.shadowOpacity = 0
@@ -254,8 +238,13 @@ final class LyricsCanvasNSView: NSView, GrooveReceiver {
         stage.transform = CATransform3DIdentity
         stage.addSublayer(voiceGlow)
         voiceGlow.shadowOpacity = 0
-        stage.addSublayer(dots)
-        dots.opacity = 0
+        stage.addSublayer(interlude)
+        let rtlSong = lines.filter { !$0.text.isEmpty }.prefix(10).contains { TextLayout.isRTL($0.text) }
+        let align = (style == .flow && !compact) ? (rtlSong ? 2 : 0) : 1
+        interlude.build(unit: fontScale * (compact ? 0.75 : (usesFlow ? 1 : 1.25)), accent: accent, scale: scaleFactor, align: align)
+        interlude.opacity = 0
+        interludeShown = false
+        interludeKey = ""
         layer?.mask = style == .flow && !compact ? fadeMask : nil
         CATransaction.commit()
         flowLines = [:]
@@ -359,7 +348,7 @@ final class LyricsCanvasNSView: NSView, GrooveReceiver {
     private var flowWidth: CGFloat { bounds.width - 12 }
     private var flowGap: CGFloat { (style == .beat ? 30 : (compact ? 18 : 24)) * fontScale }
     private var flowAnchor: CGFloat { bounds.height * (compact ? 0.46 : (style == .beat ? 0.44 : 0.40)) }
-    private var translationFont: NSFont { .systemFont(ofSize: flowFont.pointSize * 0.53, weight: .semibold) }
+    private var translationFont: NSFont { .systemFont(ofSize: flowFont.pointSize * 0.47, weight: .medium) }
     private func lf(_ size: CGFloat, _ weight: NSFont.Weight) -> NSFont { fontKind.font(size, weight) }
 
     private func translation(_ i: Int) -> String? {
@@ -387,8 +376,9 @@ final class LyricsCanvasNSView: NSView, GrooveReceiver {
                 let w = flowWidth * 0.94
                 let h = wrappedHeight(t, font: trFont, width: w)
                 let x: CGFloat = flowCentered ? (flowWidth - w) / 2 : (rtl ? flowWidth - w : 0)
-                lay.trFrame = CGRect(x: x, y: size.height + 5 * fontScale, width: w, height: h)
-                lay.size.height += h + 5 * fontScale
+                let gapAbove = 9 * fontScale
+                lay.trFrame = CGRect(x: x, y: size.height + gapAbove, width: w, height: h)
+                lay.size.height += h + gapAbove
             }
             return lay
         }
@@ -461,7 +451,9 @@ final class LyricsCanvasNSView: NSView, GrooveReceiver {
             fl.words.append((box, dim, bright, mask, empty, full))
         }
         if let f = lay.trFrame, let t = translation(i) {
-            let tr = text(t, font: translationFont, color: NSColor.white.withAlphaComponent(0.78))
+            // لون مختلف عن الكلمات (مايل للون الغلاف) حتى تبين إنها ترجمة
+            let tint = (accent.blended(withFraction: 0.55, of: .white) ?? .white).withAlphaComponent(0.82)
+            let tr = text(t, font: translationFont, color: tint)
             tr.isWrapped = true
             tr.alignmentMode = flowCentered ? .center : (lay.rtl ? .right : .left)
             tr.frame = f
@@ -481,6 +473,18 @@ final class LyricsCanvasNSView: NSView, GrooveReceiver {
         func centerY(_ i: Int) -> CGFloat {
             flowAnchor + (tops[i] + layouts[i].size.height / 2) - (tops[scrollIdx] + layouts[scrollIdx].size.height / 2)
         }
+        // الفاصل الموسيقي ياخذ مكان السطر الحالي: نفتحله مكان تحت السطر (أو فوق أول سطر) ونخليه بالنص
+        let interH = interlude.size.height + flowGap * 1.1
+        var interCenter = flowAnchor
+        var delta: CGFloat = 0
+        if gap {
+            let raw: CGFloat = cur >= 0
+                ? centerY(cur) + layouts[cur].size.height / 2 + interH / 2
+                : centerY(0) - layouts[0].size.height / 2 - interH / 2
+            delta = flowAnchor - raw
+            interCenter = flowAnchor
+        }
+        func yFor(_ i: Int) -> CGFloat { centerY(i) + delta + (gap && cur >= 0 && i > cur ? interH : 0) }
 
         // الأسطر اللي طلعت من النافذة
         for (i, fl) in flowLines where i < lo || i > hi {
@@ -498,7 +502,7 @@ final class LyricsCanvasNSView: NSView, GrooveReceiver {
             let isNew = flowLines[i] == nil
             let fl = flowLines[i] ?? buildFlowLine(i)
             flowLines[i] = fl
-            let y = centerY(i)
+            let y = yFor(i)
             let active = i == cur && !gap
             let d = i - cur
             var opacity: Float
@@ -579,16 +583,11 @@ final class LyricsCanvasNSView: NSView, GrooveReceiver {
         }
         CATransaction.commit()
 
-        // نقاط الفترة الموسيقية
+        // الفاصل الموسيقي
         let lay = layouts[scrollIdx]
-        let dx: CGFloat = flowCentered ? bounds.midX : (lay.rtl ? bounds.width - 6 - 23 : 6 + 23)
-        let dy: CGFloat = cur < 0 ? centerY(0) - layouts[0].size.height / 2 - 20 * fontScale
-                                  : centerY(scrollIdx) + lay.size.height / 2 + flowGap / 2
-        CATransaction.begin()
-        CATransaction.setAnimationDuration(animated ? 0.4 : 0)
-        dots.position = CGPoint(x: dx, y: dy)
-        dots.opacity = gap ? 0.9 : 0
-        CATransaction.commit()
+        let iw = interlude.size.width
+        let ix: CGFloat = flowCentered ? bounds.midX : (lay.rtl ? bounds.width - 6 - iw / 2 : 6 + iw / 2)
+        updateInterlude(at: CGPoint(x: ix, y: interCenter), animated: animated)
     }
 
     private func move(_ l: CALayer, toY y: CGFloat, delay: Double, animated: Bool) {
@@ -664,13 +663,48 @@ final class LyricsCanvasNSView: NSView, GrooveReceiver {
         }
         let cur = current ?? -1
         let showLine = cur >= 0 && cur < lines.count && !gap && !lines[cur].words.isEmpty
-        CATransaction.begin()
-        CATransaction.setAnimationDuration(animated ? 0.4 : 0)
-        dots.position = CGPoint(x: bounds.midX, y: bounds.height * 0.46)
-        dots.opacity = showLine ? 0 : 0.9
-        CATransaction.commit()
+        updateInterlude(at: CGPoint(x: bounds.midX, y: bounds.height * 0.46), animated: animated)
         guard showLine else { return }
         let now = layerNow(), song = clock()
+        // الترجمة بشريط خاص تحت — والكلمات ترتب نفسها بالمساحة اللي فوقه (ما يتداخلن)
+        var band: CALayer?
+        area = bounds
+        if let t = translation(cur) {
+            let font = NSFont.systemFont(ofSize: (compact ? 16 : 19) * fontScale, weight: .semibold)
+            let maxW = bounds.width * 0.86
+            let oneLine = TextLayout.measure(t, font).width
+            let tw = min(ceil(oneLine) + 4, maxW)
+            let th = wrappedHeight(t, font: font, width: tw)
+            let padX = 22 * fontScale, padY = 11 * fontScale
+            let bw = tw + padX * 2, bh = th + padY * 2
+            let card = CALayer()
+            card.frame = CGRect(x: (bounds.width - bw) / 2, y: bounds.height - bh - 4, width: bw, height: bh)
+            card.backgroundColor = NSColor.black.withAlphaComponent(0.3).cgColor
+            card.borderColor = accent.withAlphaComponent(0.28).cgColor
+            card.borderWidth = 1
+            card.cornerRadius = min(bh / 2, 18 * fontScale)
+            card.cornerCurve = .continuous
+            let tl = text(t, font: font, color: NSColor.white.withAlphaComponent(0.9))
+            tl.isWrapped = true
+            tl.alignmentMode = .center
+            tl.frame = CGRect(x: padX, y: padY, width: tw, height: th)
+            card.addSublayer(tl)
+            if !Motion.screenReduced {
+                let o = CABasicAnimation(keyPath: "opacity")
+                o.fromValue = 0; o.toValue = 1
+                let r = CABasicAnimation(keyPath: "transform.translation.y")
+                r.fromValue = 10 * fontScale; r.toValue = 0
+                let g = CAAnimationGroup()
+                g.animations = [o, r]
+                g.duration = 0.45
+                g.beginTime = now + 0.15
+                g.fillMode = .backwards
+                g.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                card.add(g, forKey: "in")
+            }
+            band = card
+            area = CGRect(x: 0, y: 0, width: bounds.width, height: max(bounds.height - bh - 18 * fontScale, bounds.height * 0.5))
+        }
         let b: CALayer
         switch style {
         case .kinetic: b = buildKinetic(lines[cur], index: cur, now: now, song: song)
@@ -678,21 +712,7 @@ final class LyricsCanvasNSView: NSView, GrooveReceiver {
         default: b = buildMinimal(lines[cur], now: now, song: song)
         }
         b.frame = bounds
-        if let t = translation(cur) {
-            let font = NSFont.systemFont(ofSize: 20 * fontScale, weight: .semibold)
-            let w = bounds.width * 0.86
-            let h = wrappedHeight(t, font: font, width: w)
-            let sub = text(t, font: font, color: NSColor.white.withAlphaComponent(0.8))
-            sub.isWrapped = true
-            sub.alignmentMode = .center
-            let y = style == .minimal ? bounds.height * 0.42 + 150 * fontScale : bounds.height * (compact ? 0.86 : 0.84)
-            sub.frame = CGRect(x: (bounds.width - w) / 2, y: min(y, bounds.height - h - 4), width: w, height: h)
-            sub.shadowColor = NSColor.black.cgColor
-            sub.shadowOpacity = 0.5
-            sub.shadowRadius = 6
-            sub.shadowOffset = .zero
-            b.addSublayer(sub)
-        }
+        if let band { b.addSublayer(band) }
         stage.addSublayer(b)
         block = b
     }
@@ -751,7 +771,7 @@ final class LyricsCanvasNSView: NSView, GrooveReceiver {
             rows[rows.count - 1].append(i)
             chars += t.count + 1
         }
-        let blockW = min(bounds.width * 0.9, 660 * fontScale)
+        let blockW = min(area.width * 0.9, 660 * fontScale)
         let ref = lf(100, .black)
         var sizes: [CGFloat] = rows.map { r in
             let w = r.map { TextLayout.measure(texts[$0], ref).width }.reduce(0, +) + CGFloat(r.count - 1) * 26
@@ -759,17 +779,17 @@ final class LyricsCanvasNSView: NSView, GrooveReceiver {
         }
         let leading: CGFloat = 0.96
         var total = sizes.reduce(0, +) * leading
-        let maxH = bounds.height * 0.84
+        let maxH = area.height * 0.84
         if total > maxH { let k = maxH / total; sizes = sizes.map { $0 * k }; total = maxH }
         let biggest = sizes.max() ?? 0
-        var y = (bounds.height - total) / 2 - bounds.height * 0.02
+        var y = (area.height - total) / 2 - area.height * 0.02
         // نوسّط البلوك على عرضه الفعلي (الصفوف ممكن تصغر لو المساحة قصيرة)
         let rowWidths: [CGFloat] = rows.enumerated().map { ri, r in
             let f = lf(sizes[ri], .black)
             return r.map { TextLayout.measure(texts[$0], f).width }.reduce(0, +) + sizes[ri] * 0.26 * CGFloat(r.count - 1)
         }
-        let actualW = min(rowWidths.max() ?? blockW, bounds.width)
-        let blockX = (bounds.width - actualW) / 2
+        let actualW = min(rowWidths.max() ?? blockW, area.width)
+        let blockX = (area.width - actualW) / 2
         var rand = Rand(index &* 131 &+ line.words.count)
 
         for (ri, r) in rows.enumerated() {
@@ -807,15 +827,15 @@ final class LyricsCanvasNSView: NSView, GrooveReceiver {
     private func buildMinimal(_ line: LyricLine, now: CFTimeInterval, song: Double) -> CALayer {
         let c = CALayer()
         let ref = lf(100, .black)
-        let cy = bounds.height * 0.42
+        let cy = area.height * 0.42
         for (k, w) in line.words.enumerated() {
             let w100 = TextLayout.measure(w.text, ref).width
-            let size = min(176 * fontScale, bounds.width * 0.92 * 100 / max(w100, 1), bounds.height * 0.5)
+            let size = min(176 * fontScale, area.width * 0.92 * 100 / max(w100, 1), area.height * 0.5)
             let font = lf(size, .black)
             let m = TextLayout.measure(w.text, font)
             let t = text(w.text, font: font, color: .white)
             t.bounds = CGRect(x: 0, y: 0, width: ceil(m.width) + 2, height: ceil(m.height))
-            t.position = CGPoint(x: bounds.midX, y: cy)
+            t.position = CGPoint(x: area.midX, y: cy)
             t.shadowColor = accent.cgColor
             t.shadowOpacity = 0.55
             t.shadowRadius = 26
@@ -823,13 +843,13 @@ final class LyricsCanvasNSView: NSView, GrooveReceiver {
             c.addSublayer(t)
             let begin = now + (w.start - song)
             enter(t, at: begin, now: now, from: CATransform3DMakeScale(0.8, 0.8, 1), duration: 0.24)
-            let out = k + 1 < line.words.count ? line.words[k + 1].start : line.end + 0.5
-            leave(t, at: now + (out - song), duration: 0.12)
+            // آخر كلمة تبقى لين يجي السطر الجاي (البلوك كله يتبدل وقتها) — ما نخلي الشاشة فاضية
+            if k + 1 < line.words.count { leave(t, at: now + (line.words[k + 1].start - song), duration: 0.12) }
         }
         let ctx = text(line.text, font: .systemFont(ofSize: 17 * fontScale, weight: .semibold), color: NSColor.white.withAlphaComponent(0.45))
         ctx.isWrapped = true
         ctx.alignmentMode = .center
-        ctx.frame = CGRect(x: bounds.width * 0.08, y: cy + 112 * fontScale, width: bounds.width * 0.84, height: 60 * fontScale)
+        ctx.frame = CGRect(x: area.width * 0.08, y: cy + 112 * fontScale, width: area.width * 0.84, height: 60 * fontScale)
         c.addSublayer(ctx)
         return c
     }
@@ -840,7 +860,7 @@ final class LyricsCanvasNSView: NSView, GrooveReceiver {
         let rtl = TextLayout.isRTL(line.text)
         let n = line.words.count
         var rand = Rand(index &* 7919 &+ n &* 104729)
-        let area = CGRect(x: bounds.width * 0.1, y: bounds.height * 0.2, width: bounds.width * 0.8, height: bounds.height * 0.4)
+        let area = CGRect(x: area.width * 0.1, y: area.height * 0.2, width: area.width * 0.8, height: area.height * 0.4)
         let pts: [CGPoint] = (0..<n).map { k in
             var fx = n == 1 ? 0.5 : CGFloat(k) / CGFloat(n - 1)
             fx += (rand.next() - 0.5) * (0.6 / CGFloat(max(n, 2)))
@@ -925,7 +945,7 @@ final class LyricsCanvasNSView: NSView, GrooveReceiver {
             let bm = TextLayout.measure(w.text, bigFont)
             let big = text(w.text, font: bigFont, color: .white)
             big.bounds = CGRect(x: 0, y: 0, width: ceil(bm.width) + 2, height: ceil(bm.height))
-            let bx = min(max(p.x + 10, bm.width / 2 + 8), bounds.width - bm.width / 2 - 8)
+            let bx = min(max(p.x + 10, bm.width / 2 + 8), area.width - bm.width / 2 - 8)
             big.position = CGPoint(x: bx, y: p.y + 46 * fontScale)
             big.shadowColor = NSColor.black.cgColor
             big.shadowOpacity = 0.4
@@ -938,10 +958,45 @@ final class LyricsCanvasNSView: NSView, GrooveReceiver {
         return c
     }
 
+    // MARK: - الفاصل الموسيقي
+
+    /// يظهر/يختفي الفاصل، ويبدأ عدّه من جديد لما يتغير السطر أو تنضبط المزامنة
+    private func updateInterlude(at p: CGPoint, animated: Bool) {
+        let cur = current ?? -1
+        let showIt = gap && !lines.isEmpty
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(animated ? 0.5 : 0)
+        CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeInEaseOut))
+        interlude.position = p
+        if showIt != interludeShown {
+            interludeShown = showIt
+            interlude.opacity = showIt ? 1 : 0
+            interlude.transform = showIt ? CATransform3DIdentity : CATransform3DMakeScale(0.92, 0.92, 1)
+        }
+        CATransaction.commit()
+        guard showIt else { interludeKey = ""; return }
+        let key = "\(cur)|\(token)|\(sync?.media ?? 0)"
+        guard key != interludeKey else { return }
+        interludeKey = key
+        let song = clock()
+        let nextIdx = ((cur + 1)..<lines.count).first { !lines[$0].words.isEmpty }
+        let title = cur < 0 ? "INTRO" : (nextIdx == nil ? "OUTRO" : "INSTRUMENTAL")
+        let end = nextIdx.map { lines[$0].time }
+        let start: Double = cur >= 0 ? min(lines[cur].words.isEmpty ? lines[cur].time : lines[cur].end, song) : 0
+        let remaining = end.map { max($0 - song, 0) } ?? 0
+        let p0 = end.map { (song - start) / max($0 - start, 0.1) } ?? 0
+        let next = nextIdx.map { i -> String in
+            let w = lines[i].words.prefix(6).map(\.text).joined(separator: " ")
+            return lines[i].words.count > 6 ? w + "…" : w
+        }
+        interlude.start(title: title, next: next, progress: p0, remaining: remaining, now: layerNow())
+    }
+
     // MARK: - الإيقاع
 
     func groove(_ f: GrooveFrame) {
         guard window != nil, !Motion.screenReduced, !paused else { return }
+        if interludeShown { interlude.levels(f.bands, beat: f.beat) }
         let k = CGFloat(0.4 + intensity * 0.6)
         // التوهج ورا السطر يقوى ويه صوت المغني
         if usesFlow, current.map({ $0 >= 0 }) == true, !gap {
@@ -977,6 +1032,7 @@ final class LyricsCanvasNSView: NSView, GrooveReceiver {
     }
 
     func grooveEnded() {
+        if interlude.live { interlude.runIdle() }
         CATransaction.begin()
         CATransaction.setAnimationDuration(0.4)
         stage.transform = CATransform3DIdentity
@@ -1022,5 +1078,199 @@ final class LyricsCanvasNSView: NSView, GrooveReceiver {
         hover = nil
         if usesFlow, current != nil { applyFlow(animated: true) }
         NSCursor.arrow.set()
+    }
+}
+
+// MARK: - الفاصل الموسيقي
+
+/// لما المغني يسكت ويبقى اللحن: أعمدة تتحرك ويه الموسيقى الحقيقية + اسم المقطع (INTRO / INSTRUMENTAL / OUTRO)
+/// + خط يتعبى لين يرجع الغناء + أول كلمات السطر الجاي قبل ٣ ثواني. كله Core Animation.
+final class InterludeLayer: CALayer {
+    static let barCount = 9
+    private var bars: [CALayer] = []
+    private let label = CATextLayer()
+    private let track = CALayer()
+    private let fill = CALayer()
+    private let nextText = CATextLayer()
+    private var unit: CGFloat = 1
+    private(set) var live = false
+    private var lastLevels = [CGFloat](repeating: 0, count: InterludeLayer.barCount)
+
+    /// ٠ يسار، ١ وسط، ٢ يمين (ويه اتجاه الكلمات)
+    private var align = 1
+    var size: CGSize { CGSize(width: 440 * unit, height: 150 * unit) }
+
+    override init() {
+        super.init()
+        for _ in 0..<Self.barCount {
+            let b = CALayer()
+            b.shadowOffset = .zero
+            b.shadowRadius = 8
+            b.shadowOpacity = 0.7
+            addSublayer(b)
+            bars.append(b)
+        }
+        for t in [label, nextText] {
+            t.alignmentMode = .center
+            t.truncationMode = .end
+            t.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull()]
+            addSublayer(t)
+        }
+        track.backgroundColor = NSColor.white.withAlphaComponent(0.14).cgColor
+        addSublayer(track)
+        fill.anchorPoint = CGPoint(x: 0, y: 0.5)
+        addSublayer(fill)
+        opacity = 0
+    }
+
+    override init(layer: Any) { super.init(layer: layer) }
+    required init?(coder: NSCoder) { fatalError() }
+
+    /// القياسات والألوان (مع كل إعادة بناء للكلمات)
+    func build(unit u: CGFloat, accent: NSColor, scale: CGFloat, align: Int = 1) {
+        unit = u
+        self.align = align
+        bounds = CGRect(origin: .zero, size: size)
+        let barColor = (accent.blended(withFraction: 0.3, of: .white) ?? accent).cgColor
+        let bw = 7 * u, gap = 9 * u, maxH = 60 * u
+        let total = CGFloat(Self.barCount) * bw + CGFloat(Self.barCount - 1) * gap
+        // بداية العناصر حسب المحاذاة
+        func left(_ w: CGFloat) -> CGFloat { align == 0 ? 0 : (align == 2 ? size.width - w : (size.width - w) / 2) }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (i, b) in bars.enumerated() {
+            b.bounds = CGRect(x: 0, y: 0, width: bw, height: maxH)
+            b.cornerRadius = bw / 2
+            b.position = CGPoint(x: left(total) + bw / 2 + CGFloat(i) * (bw + gap), y: 36 * u)
+            b.shadowRadius = 10 * u
+            b.backgroundColor = barColor
+            b.shadowColor = accent.cgColor
+            if !live { b.transform = CATransform3DMakeScale(1, 0.18, 1) }
+        }
+        let mode: CATextLayerAlignmentMode = align == 0 ? .left : (align == 2 ? .right : .center)
+        label.alignmentMode = mode
+        nextText.alignmentMode = mode
+        label.frame = CGRect(x: 0, y: 78 * u, width: size.width, height: 18 * u)
+        label.contentsScale = scale
+        let tw = 230 * u
+        track.frame = CGRect(x: left(tw), y: 106 * u, width: tw, height: 4 * u)
+        track.cornerRadius = 2 * u
+        fill.bounds = CGRect(x: 0, y: 0, width: tw, height: 4 * u)
+        fill.position = CGPoint(x: left(tw), y: 108 * u)
+        fill.cornerRadius = 2 * u
+        fill.backgroundColor = barColor
+        fill.shadowColor = accent.cgColor
+        fill.shadowOpacity = 0.8
+        fill.shadowRadius = 4
+        fill.shadowOffset = .zero
+        nextText.frame = CGRect(x: 0, y: 120 * u, width: size.width, height: 26 * u)
+        nextText.contentsScale = scale
+        CATransaction.commit()
+        if !live { runIdle() }
+    }
+
+    /// يبدأ فاصل جديد: الاسم، والسطر الجاي، والوقت اللي باقي لين يرجع الغناء
+    func start(title: String, next: String?, progress p0: Double, remaining: Double, now: CFTimeInterval) {
+        label.string = NSAttributedString(string: title, attributes: [
+            .font: NSFont.systemFont(ofSize: 13 * unit, weight: .bold),
+            .foregroundColor: NSColor.white.withAlphaComponent(0.62),
+            .kern: 4 * unit,
+        ])
+        let hasEnd = remaining > 0.4
+        track.isHidden = !hasEnd
+        fill.isHidden = !hasEnd
+        fill.removeAllAnimations()
+        nextText.removeAllAnimations()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        fill.setValue(1, forKeyPath: "transform.scale.x")
+        if let next, hasEnd {
+            nextText.string = NSAttributedString(string: "Next  ·  " + next, attributes: [
+                .font: NSFont.systemFont(ofSize: 17 * unit, weight: .semibold),
+                .foregroundColor: NSColor.white.withAlphaComponent(0.75),
+            ])
+            nextText.opacity = 1
+        } else {
+            nextText.string = nil
+            nextText.opacity = 0
+        }
+        CATransaction.commit()
+        guard hasEnd else { return }
+        // الخط يتعبى لين يرجع الغناء
+        let grow = CABasicAnimation(keyPath: "transform.scale.x")
+        grow.fromValue = max(min(p0, 1), 0.001)
+        grow.toValue = 1
+        grow.duration = remaining
+        grow.beginTime = now
+        grow.fillMode = .backwards
+        fill.add(grow, forKey: "grow")
+        // السطر الجاي يطلع آخر ٣ ثواني
+        if next != nil, remaining > 3 {
+            let appear = CABasicAnimation(keyPath: "opacity")
+            appear.fromValue = 0
+            appear.toValue = 1
+            appear.duration = 0.6
+            appear.beginTime = now + remaining - 3
+            appear.fillMode = .backwards
+            nextText.add(appear, forKey: "appear")
+            let rise = CABasicAnimation(keyPath: "transform.translation.y")
+            rise.fromValue = 8 * unit
+            rise.toValue = 0
+            rise.duration = 0.6
+            rise.beginTime = now + remaining - 3
+            rise.fillMode = .backwards
+            rise.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            nextText.add(rise, forKey: "rise")
+        }
+    }
+
+    /// الأعمدة ويه الموسيقى الحقيقية (البيس بالنص، والحدة بالأطراف)
+    func levels(_ bands: [Float], beat: Bool) {
+        guard !bands.isEmpty else { return }
+        if !live {
+            live = true
+            bars.forEach { $0.removeAnimation(forKey: "idle") }
+        }
+        let n = Self.barCount
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(0.09)
+        CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+        for (i, b) in bars.enumerated() {
+            let center = Double(n - 1) / 2
+            let pos = abs(Double(i) - center) / max(center, 1) * Double(bands.count - 1)
+            let lo = Int(pos), hi = min(lo + 1, bands.count - 1)
+            let v = CGFloat(bands[lo] + (bands[hi] - bands[lo]) * Float(pos - Double(lo)))
+            let h = 0.14 + 0.86 * min(max(v, 0), 1)
+            guard abs(h - lastLevels[i]) > 0.02 else { continue }
+            lastLevels[i] = h
+            b.transform = CATransform3DMakeScale(1, h, 1)
+        }
+        CATransaction.commit()
+        if beat {
+            // الضربة: الأعمدة تلمع لحظة
+            for b in bars {
+                let g = CAKeyframeAnimation(keyPath: "shadowOpacity")
+                g.values = [0.7, 1, 0.7]
+                g.duration = 0.25
+                b.add(g, forKey: "beat")
+            }
+        }
+    }
+
+    /// بدون صوت حقيقي: موجة ناعمة تمشي على الأعمدة
+    func runIdle() {
+        live = false
+        for (i, b) in bars.enumerated() {
+            b.removeAnimation(forKey: "idle")
+            let a = CAKeyframeAnimation(keyPath: "transform.scale.y")
+            a.values = [0.2, 0.75, 0.35, 0.9, 0.2]
+            a.keyTimes = [0, 0.25, 0.5, 0.75, 1]
+            a.duration = 1.9
+            a.repeatCount = .infinity
+            a.timingFunctions = Array(repeating: CAMediaTimingFunction(name: .easeInEaseOut), count: 4)
+            a.timeOffset = Double(i) * 0.16
+            b.add(a, forKey: "idle")
+            lastLevels[i] = 0
+        }
     }
 }
