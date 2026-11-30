@@ -1,0 +1,611 @@
+import AppKit
+import SwiftUI
+
+// MARK: - كلمات الأغنية (متزامنة)
+
+struct LyricWord: Equatable {
+    let text: String
+    let start: Double
+    let end: Double
+}
+
+struct LyricLine: Equatable {
+    let time: Double
+    let end: Double
+    let text: String
+    var words: [LyricWord]
+}
+
+/// يجيب كلمات الأغنية المتزامنة من LRCLIB (مجاني بدون حساب) — يرسل اسم الأغنية والفنان بس.
+/// - يعرف نسخ slowed / sped up ويمط التوقيت على طول الأغنية الحقيقي.
+/// - إذا النسخة مختلفة (فيديو بمقدمة طويلة) ما يعرض كلمات غلط.
+final class LyricsStore: ObservableObject {
+    @Published private(set) var lines: [LyricLine] = []
+    @Published private(set) var status: Status = .idle
+    @Published private(set) var displayTitle = ""
+    @Published private(set) var displayArtist = ""
+
+    enum Status: Equatable { case idle, loading, found, missing }
+
+    /// نعرض الكلمة قبل وقتها بشوية (وقت الرسم + الحركة) حتى تبين بالضبط ويه الصوت
+    static let lead: Double = 0.18
+
+    /// ضبط يدوي للتزامن (ثواني): موجب = الكلمات تتأخر. ينحفظ لكل أغنية.
+    @Published private(set) var userOffset: Double = 0
+
+    func nudge(_ d: Double) {
+        userOffset = ((userOffset + d) * 10).rounded() / 10
+        if !key.isEmpty { UserDefaults.standard.set(userOffset, forKey: "lyricsOffset.\(key)") }
+    }
+
+    /// الفرق اللي لقاه التحليل التلقائي بين الكلمات والصوت الحقيقي (ثواني)
+    @Published private(set) var autoOffset: Double = 0
+    @Published private(set) var autoLocked = false
+    /// تأخير السماعة (بلوتوث مثلاً) — اللي تسمعه يتأخر عن اللي يطلع من الماك
+    @Published var outputLatency: Double = 0
+
+    func setAuto(_ offset: Double, locked: Bool) {
+        let v = (offset * 100).rounded() / 100
+        if abs(v - autoOffset) >= 0.03 { autoOffset = v }
+        if locked != autoLocked { autoLocked = locked }
+    }
+
+    var offsetLabel: String {
+        if userOffset != 0 { return String(format: "Sync %+.1fs", userOffset) }
+        if autoLocked { return autoOffset == 0 ? "Auto ✓" : String(format: "Auto %+.2fs", autoOffset) }
+        return "Sync 0.0s"
+    }
+
+    /// كل ما تغيّر شي بالتزامن هذا الرقم يتغير (حتى الحركات تنعاد جدولتها)
+    var syncToken: Int { Int(((userOffset + autoOffset + outputLatency) * 100).rounded()) &+ Int(scaleFix * 100_000) }
+
+    /// وقت الأغنية اللي نعرض عليه الكلمات
+    func songTime(_ elapsed: Double) -> Double { elapsed + Self.lead - userOffset - autoOffset - outputLatency }
+    /// العكس: وين لازم توصل الأغنية حتى يبدأ هذا الوقت
+    func elapsed(forSongTime t: Double) -> Double { t - Self.lead + userOffset + autoOffset + outputLatency }
+
+    // الترجمة (على الجهاز) — سطر مقابل كل سطر
+    enum TranslationState: Equatable { case idle, working, done, failed, notNeeded }
+    @Published private(set) var translations: [String] = []
+    @Published private(set) var translationState: TranslationState = .idle
+    private var translationCache: [String: [String]] = [:]
+    var translationKey: String { key }
+
+    /// أغلب الأسطر عربية → ما تحتاج ترجمة
+    var isArabic: Bool {
+        let texts = lines.filter { !$0.text.isEmpty }
+        guard !texts.isEmpty else { return false }
+        return texts.filter { TextLayout.isRTL($0.text) }.count * 2 > texts.count
+    }
+
+    func setTranslations(_ t: [String], forKey k: String) {
+        translationCache[k] = t
+        guard k == key, t.count == lines.count else { return }
+        translations = t
+        translationState = .done
+    }
+
+    func markTranslation(_ state: TranslationState) { translationState = state }
+
+    private var key = ""
+    private var cache: [String: (lrc: String, scale: Double, title: String, artist: String)] = [:]
+    /// النص الأصلي ومقياس الوقت (حتى نعيد التوقيت لو تغيّرت السرعة)
+    private var rawLRC = ""
+    private var baseScale = 1.0
+    /// تصحيح سرعة الكلمات (للنسخ slowed/sped up اللي سرعتها مو معروفة بالضبط) — ينحفظ لكل أغنية
+    @Published private(set) var scaleFix = 1.0
+    private var lastTap: (elapsed: Double, raw: Double)?
+    /// السرعة انضبطت باليد (ضغطتين) → التلقائي ما يغيّرها
+    private(set) var manualScale = false
+
+    /// المزامنة التلقائية لقت إن سرعة الكلمات لازم تتغير (نسخ slowed / sped up)
+    func applyAutoScale(_ m: Double) {
+        guard m > 0.85, m < 1.15, !rawLRC.isEmpty else { return }
+        scaleFix *= m
+        UserDefaults.standard.set(scaleFix, forKey: "lyricsScale.\(key)")
+        autoOffset = 0
+        autoLocked = false
+        retime()
+    }
+
+    var hasLyrics: Bool { !lines.isEmpty }
+
+    private func retime() { lines = rawLRC.isEmpty ? [] : Self.parse(rawLRC, scale: baseScale * scaleFix) }
+
+    /// "اضغط لما يبدأ السطر": نخلي أقرب سطر يبدأ هسه بالضبط.
+    /// ضغطة ثانية بعد نص دقيقة أو أكثر تصلّح السرعة هم (حتى ما يرجع ينحرف).
+    /// يرجع نص يوصف اللي صار.
+    func tapSync(elapsed: Double) -> String {
+        guard !lines.isEmpty else { return "No lyrics" }
+        let now = songTime(elapsed)
+        guard let j = lines.indices.filter({ !lines[$0].words.isEmpty })
+            .min(by: { abs(lines[$0].time - now) < abs(lines[$1].time - now) }) else { return "No lyrics" }
+        return anchor(line: j, elapsed: elapsed)
+    }
+
+    /// "هذا السطر ينغنّى هسه": نخلي السطر j يبدأ بهاي اللحظة (حتى لو الكلمات بعيدة كلش عن الصوت).
+    /// نقطة ثانية بعد نص دقيقة أو أكثر تضبط السرعة هم.
+    func anchor(line j: Int, elapsed: Double) -> String {
+        guard j >= 0, j < lines.count else { return "No lyrics" }
+        let scale = baseScale * scaleFix
+        let raw = lines[j].time / scale
+        var note = ""
+        if let a = lastTap, elapsed - a.elapsed >= 25, abs(raw - a.raw) > 10 {
+            // نقطتين متباعدتين → نحسب السرعة الحقيقية
+            let s2 = (elapsed - a.elapsed) / (raw - a.raw)
+            if abs(s2 / scale - 1) < 0.08 {
+                scaleFix = s2 / baseScale
+                manualScale = true
+                UserDefaults.standard.set(scaleFix, forKey: "lyricsScale.\(key)")
+                retime()
+                note = String(format: " · speed ×%.3f", scaleFix)
+            }
+        }
+        lastTap = (elapsed, raw)
+        let lineTime = raw * baseScale * scaleFix
+        userOffset = ((elapsed + Self.lead - autoOffset - outputLatency - lineTime) * 100).rounded() / 100
+        if !key.isEmpty { UserDefaults.standard.set(userOffset, forKey: "lyricsOffset.\(key)") }
+        return String(format: "Synced %+.2fs", userOffset) + note
+    }
+
+    func resetSync() {
+        userOffset = 0; scaleFix = 1; lastTap = nil; manualScale = false
+        UserDefaults.standard.removeObject(forKey: "lyricsOffset.\(key)")
+        UserDefaults.standard.removeObject(forKey: "lyricsScale.\(key)")
+        retime()
+    }
+
+    func load(title: String, artist: String, album: String, duration: Double, fromBrowser: Bool) {
+        let k = "\(title)|\(artist)|\(Int(duration))"
+        guard k != key else { return }
+        key = k
+        userOffset = UserDefaults.standard.double(forKey: "lyricsOffset.\(k)")
+        let savedScale = UserDefaults.standard.double(forKey: "lyricsScale.\(k)")
+        scaleFix = savedScale > 0.5 ? savedScale : 1
+        manualScale = false
+        lastTap = nil
+        rawLRC = ""
+        baseScale = 1
+        autoOffset = 0
+        autoLocked = false
+        let info = Self.analyze(title: title, artist: artist, fromBrowser: fromBrowser)
+        displayTitle = info.track
+        displayArtist = info.artist
+        lines = []
+        translations = []
+        translationState = .idle
+        guard !info.track.isEmpty else { status = .idle; return }
+        if let c = cache[k] {
+            rawLRC = c.lrc; baseScale = c.scale
+            retime()
+            displayTitle = c.title; displayArtist = c.artist
+            if let t = translationCache[k], t.count == lines.count { translations = t; translationState = .done }
+            status = lines.isEmpty ? .missing : .found
+            return
+        }
+        status = .loading
+        Task {
+            let result = await Self.fetch(info, duration: duration)
+            await MainActor.run { [weak self] in
+                guard let self, self.key == k else { return }
+                let t = result?.title ?? info.track, a = result?.artist ?? info.artist
+                self.cache[k] = (result?.lrc ?? "", result?.scale ?? 1, t, a)
+                self.rawLRC = result?.lrc ?? ""
+                self.baseScale = result?.scale ?? 1
+                self.retime()
+                self.displayTitle = t
+                self.displayArtist = a
+                self.status = self.lines.isEmpty ? .missing : .found
+            }
+        }
+    }
+
+    /// السطر الحالي (أو nil قبل أول سطر)
+    func lineIndex(at t: Double) -> Int? {
+        let t = t + Self.lead
+        var lo = 0, hi = lines.count - 1, ans: Int?
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            if lines[mid].time <= t { ans = mid; lo = mid + 1 } else { hi = mid - 1 }
+        }
+        return ans
+    }
+
+    // MARK: تحليل العنوان
+
+    struct TitleInfo {
+        var track: String
+        var artist: String
+        /// العنوان كامل بعد التنظيف (للبحث)
+        var query: String
+        /// نسخة سرعتها متغيّرة (slowed / sped up / nightcore)
+        var tempoChanged: Bool { tempo != 0 }
+        /// +1 أبطأ (slowed) / -1 أسرع (sped up, nightcore) / 0 عادي
+        var tempo: Int
+        /// "الأغنية - الفنان" محتمل (يوتيوب) — نجرب الترتيبين
+        var swappable: Bool
+    }
+
+    static func analyze(title: String, artist: String, fromBrowser: Bool) -> TitleInfo {
+        let slower = title.range(of: #"slowed|daycore"#, options: [.regularExpression, .caseInsensitive]) != nil
+        let faster = title.range(of: #"sped\s*up|speed\s*up|nightcore"#, options: [.regularExpression, .caseInsensitive]) != nil
+        let tempo = slower ? 1 : (faster ? -1 : 0)
+        var t = title, a = artist
+        t = t.replacingOccurrences(of: #"\s*[\(\[【][^\)\]】]*[\)\]】]"#, with: "", options: .regularExpression)
+        if let r = t.range(of: #"\s*(\||//).*$"#, options: .regularExpression) { t.removeSubrange(r) }
+        // كلمات slowed/reverb اللي برّا الأقواس
+        t = t.replacingOccurrences(of: #"\s*[-–—]?\s*(super\s+)?(slowed|sped\s*up|speed\s*up|nightcore|daycore)(\s*(\+|&|and)\s*reverb)?.*$"#,
+                                   with: "", options: [.regularExpression, .caseInsensitive])
+        var swappable = false
+        if fromBrowser, let r = t.range(of: #"\s+[-–—]\s+"#, options: .regularExpression) {
+            let left = String(t[..<r.lowerBound]), right = String(t[r.upperBound...])
+            if !left.isEmpty, !right.isEmpty { a = left; t = right; swappable = true }
+        }
+        // عنوان بلغتين ("Song - الأغنية"): ناخذ الجزء الأول، ونشيل الكلمات اللي بخط ثاني
+        if swappable, let r = t.range(of: #"\s+[-–—]\s+"#, options: .regularExpression) { t = String(t[..<r.lowerBound]) }
+        let ws = t.split(separator: " ")
+        if let first = ws.first(where: { $0.contains(where: \.isLetter) }) {
+            let rtl = TextLayout.isRTL(String(first))
+            let keep = ws.prefix { !$0.contains(where: \.isLetter) || TextLayout.isRTL(String($0)) == rtl }
+            if !keep.isEmpty, keep.count < ws.count { t = keep.joined(separator: " ") }
+        }
+        let feat = #"\s+[\(\[]?(ft\.?|feat\.?|featuring)\s.*$"#
+        t = t.replacingOccurrences(of: feat, with: "", options: [.regularExpression, .caseInsensitive])
+        a = a.replacingOccurrences(of: feat, with: "", options: [.regularExpression, .caseInsensitive])
+        t = t.replacingOccurrences(of: #"\s+(official\s+(music\s+)?video|official\s+audio|lyrics?|lyric video|audio|hd|4k)\s*$"#,
+                                   with: "", options: [.regularExpression, .caseInsensitive])
+        a = a.replacingOccurrences(of: #"\s*(- Topic|VEVO)$"#, with: "", options: [.regularExpression, .caseInsensitive])
+        if let r = a.range(of: #"\s*(,|&| x | and )\s*"#, options: [.regularExpression, .caseInsensitive]) {
+            a = String(a[..<r.lowerBound])
+        }
+        t = t.trimmingCharacters(in: .whitespacesAndNewlines)
+        a = a.trimmingCharacters(in: .whitespacesAndNewlines)
+        return TitleInfo(track: t, artist: a, query: "\(a) \(t)".trimmingCharacters(in: .whitespaces),
+                         tempo: tempo, swappable: swappable)
+    }
+
+    static func normalize(_ s: String) -> String {
+        s.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
+            .replacingOccurrences(of: #"[^\p{L}\p{N} ]"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
+    }
+
+    // MARK: الجلب
+
+    private struct Entry: Decodable {
+        let trackName: String?
+        let artistName: String?
+        let duration: Double?
+        let syncedLyrics: String?
+    }
+
+    private static func get<T: Decodable>(_ path: String, _ items: [URLQueryItem], as: T.Type) async -> T? {
+        var c = URLComponents(string: "https://lrclib.net/api/\(path)")
+        c?.queryItems = items
+        guard let u = c?.url else { return nil }
+        var req = URLRequest(url: u, timeoutInterval: 10)
+        req.setValue("DynamicIsland (local app)", forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        return try? JSONDecoder().decode(T.self, from: data)
+    }
+
+    /// مقياس الوقت إذا النسخة تطابق، أو nil إذا ما تطابق
+    private static func timeScale(playing: Double, lyrics: Double?, tempo: Int) -> Double? {
+        guard playing > 0, let l = lyrics, l > 0 else { return tempo == 0 ? 1 : nil }
+        let r = playing / l
+        switch tempo {
+        case 1: return (1.02...1.45).contains(r) ? r : nil    // slowed: النسخة أطول
+        case -1: return (0.68...0.98).contains(r) ? r : nil   // sped up: أقصر
+        default: return abs(playing - l) <= 5 ? 1 : nil
+        }
+    }
+
+    private static func fetch(_ info: TitleInfo, duration: Double) async -> (lrc: String, scale: Double, title: String, artist: String)? {
+        func accept(_ e: Entry) -> (lrc: String, scale: Double, title: String, artist: String)? {
+            guard let s = e.syncedLyrics, !s.isEmpty,
+                  let scale = timeScale(playing: duration, lyrics: e.duration, tempo: info.tempo) else { return nil }
+            diag("lyrics: matched (scale \(String(format: "%.3f", scale)), \(Int(e.duration ?? 0))s vs \(Int(duration))s)")
+            return (s, scale, e.trackName ?? info.track, e.artistName ?? info.artist)
+        }
+
+        // ٠) نسخ slowed / sped up: الموقع عنده كلمات موقّتة لنسخ كثيرة منها نفسها —
+        //    لو لقينا وحدة بنفس طول الفيديو نستخدمها مباشرة (بدون تخمين سرعة)
+        if info.tempo != 0, duration > 0 {
+            let words = info.tempo > 0 ? ["slowed", "slowed reverb"] : ["sped up", "nightcore"]
+            var pool: [Entry] = []
+            for w in words {
+                if let r = await get("search", [URLQueryItem(name: "q", value: "\(info.track) \(w)")], as: [Entry].self) { pool += r }
+            }
+            let want = normalize(info.track)
+            let artistFirst = normalize(info.artist).split(separator: " ").first.map(String.init) ?? ""
+            let exact = pool
+                .filter { e in
+                    guard !(e.syncedLyrics ?? "").isEmpty, let d = e.duration, abs(d - duration) <= 2.5 else { return false }
+                    let name = normalize(e.trackName ?? "")
+                    return !want.isEmpty && name.contains(want)
+                }
+                .sorted { a, b in
+                    // نفضّل اللي فنانها مذكور، وبعدين الأقرب بالطول
+                    let fa = !artistFirst.isEmpty && normalize(a.artistName ?? "").contains(artistFirst)
+                    let fb = !artistFirst.isEmpty && normalize(b.artistName ?? "").contains(artistFirst)
+                    if fa != fb { return fa }
+                    return abs((a.duration ?? 0) - duration) < abs((b.duration ?? 0) - duration)
+                }
+            if let e = exact.first, let s = e.syncedLyrics {
+                diag("lyrics: matched a \(info.tempo > 0 ? "slowed" : "sped-up") release directly (\(Int(e.duration ?? 0))s vs \(Int(duration))s)")
+                return (s, 1, info.track, e.artistName ?? info.artist)
+            }
+        }
+
+        // ١) مطابقة مباشرة — والترتيب المعكوس (يوتيوب: "الأغنية - الفنان")
+        var tries = [(info.track, info.artist)]
+        if info.swappable { tries.append((info.artist, info.track)) }
+        for (track, artist) in tries {
+            var items = [URLQueryItem(name: "track_name", value: track)]
+            if !artist.isEmpty { items.append(URLQueryItem(name: "artist_name", value: artist)) }
+            if !info.tempoChanged, duration > 0 {
+                items.append(URLQueryItem(name: "duration", value: String(Int(duration.rounded()))))
+            }
+            if let e = await get("get", items, as: Entry.self), let ok = accept(e) { return ok }
+        }
+
+        // ٢) بحث بالعنوان كامل، ونختار اللي اسمه موجود فعلاً بالعنوان
+        guard let results = await get("search", [URLQueryItem(name: "q", value: info.query)], as: [Entry].self) else {
+            diag("lyrics: search failed")
+            return nil
+        }
+        let hay = normalize(info.query)
+        let ranked = results
+            .filter { !($0.syncedLyrics ?? "").isEmpty }
+            .compactMap { e -> (Entry, Int, Double)? in
+                let name = normalize(e.trackName ?? "")
+                guard !name.isEmpty, hay.contains(name) else { return nil }
+                let artistFirst = normalize(e.artistName ?? "").split(separator: " ").first.map(String.init) ?? ""
+                let score = (artistFirst.isEmpty || hay.contains(artistFirst)) ? 2 : 1
+                guard let scale = timeScale(playing: duration, lyrics: e.duration, tempo: info.tempo) else { return nil }
+                // نفضّل النسبة الطبيعية: slowed ≈ ١.١٥، sped up ≈ ٠.٨٥
+                let ideal = info.tempo == 1 ? 1.15 : (info.tempo == -1 ? 0.85 : 1)
+                return (e, score, abs(scale - ideal))
+            }
+            .sorted { $0.1 != $1.1 ? $0.1 > $1.1 : $0.2 < $1.2 }
+        if let best = ranked.first, let ok = accept(best.0) { return ok }
+        diag("lyrics: no matching version (\(results.count) results)")
+        return nil
+    }
+
+    /// صيغة LRC: [mm:ss.xx] النص — والوقت يتضرب بالمقياس (للنسخ البطيئة/السريعة)
+    static func parse(_ lrc: String, scale: Double = 1) -> [LyricLine] {
+        let tag = try! NSRegularExpression(pattern: #"\[(\d+):(\d+(?:\.\d+)?)\]"#)
+        var raw: [(Double, String)] = []
+        for line in lrc.split(whereSeparator: \.isNewline) {
+            let s = String(line), ns = s as NSString
+            let matches = tag.matches(in: s, range: NSRange(location: 0, length: ns.length))
+            guard let last = matches.last else { continue }
+            let text = ns.substring(from: last.range.upperBound).trimmingCharacters(in: .whitespaces)
+            for m in matches {
+                let t = Double(ns.substring(with: m.range(at: 1)))! * 60 + Double(ns.substring(with: m.range(at: 2)))!
+                raw.append((t * scale, text))
+            }
+        }
+        raw.sort { $0.0 < $1.0 }
+
+        var out: [LyricLine] = []
+        for (i, (t, text)) in raw.enumerated() {
+            let next = i + 1 < raw.count ? raw[i + 1].0 : t + 5
+            let tokens = text.split(separator: " ").map(String.init)
+            // مدة الغناء: لحد السطر الجاي، بس ما نمطها على فترة موسيقى طويلة
+            let natural = (Double(tokens.count) * 0.5 + 0.8) * scale
+            let sung = max(0.6, min(next - t - 0.1, natural))
+            let weights = tokens.map { Double($0.count) + 2 }
+            let total = max(weights.reduce(0, +), 1)
+            var acc = 0.0
+            var words: [LyricWord] = []
+            for (k, w) in tokens.enumerated() {
+                let s = t + sung * acc / total
+                acc += weights[k]
+                words.append(LyricWord(text: w, start: s, end: t + sung * acc / total))
+            }
+            out.append(LyricLine(time: t, end: t + sung, text: text, words: words))
+        }
+        return out
+    }
+
+    /// للمعاينة (Snapshot)
+    func preview(title: String, artist: String, lrc: String) {
+        displayTitle = title; displayArtist = artist
+        rawLRC = lrc; baseScale = 1
+        lines = Self.parse(lrc); status = .found
+    }
+}
+
+// MARK: - شاشة القفل
+
+/// نافذة فوق شاشة القفل (SkyLight — نفس مستوى إشعارات شاشة القفل).
+/// شفافة وما تستقبل الماوس، وتغطي بس وسط الشاشة (مو الساعة ولا خانة الباسورد).
+final class LockScreenLyrics {
+    private var window: NSWindow?
+    private var attached = false
+    private var visible = false
+    private let music: NowPlayingMonitor
+    private let lyrics: LyricsStore
+    private(set) var isLocked = false
+
+    init(music: NowPlayingMonitor, lyrics: LyricsStore) {
+        self.music = music
+        self.lyrics = lyrics
+        // يمكن التطبيق اشتغل والشاشة مقفلة أصلاً
+        if let d = CGSessionCopyCurrentDictionary() as? [String: Any], d["CGSSessionScreenIsLocked"] as? Bool == true {
+            isLocked = true
+        }
+        let dnc = DistributedNotificationCenter.default()
+        dnc.addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
+            self?.isLocked = true
+            self?.update()
+        }
+        dnc.addObserver(forName: .init("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
+            self?.isLocked = false
+            self?.update()
+        }
+    }
+
+    func update() {
+        let show = isLocked && Feature.lockLyrics.isOn && music.hasTrack && music.isPlaying
+        if show { present() } else { dismiss() }
+    }
+
+    private func present() {
+        guard !visible else { return }   // طالعة أصلاً — ما نعيد الظهور (كان يرمش)
+        visible = true
+        let screen = NSScreen.notchScreen ?? NSScreen.screens[0]
+        let f = screen.frame
+        // وسط الشاشة: بين الساعة وخانة الباسورد
+        let frame = NSRect(x: f.minX, y: f.minY + f.height * 0.27, width: f.width, height: f.height * 0.40)
+        if window == nil {
+            let w = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+            w.isOpaque = false
+            w.backgroundColor = .clear
+            w.hasShadow = false
+            w.ignoresMouseEvents = true
+            w.level = .screenSaver
+            w.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+            w.isReleasedWhenClosed = false
+            let host = NSHostingView(rootView: LockLyricsView(music: music, lyrics: lyrics))
+            host.wantsLayer = true
+            host.layer?.backgroundColor = .clear
+            w.contentView = host
+            window = w
+        }
+        guard let w = window else { return }
+        if w.contentView == nil {
+            let host = NSHostingView(rootView: LockLyricsView(music: music, lyrics: lyrics))
+            host.wantsLayer = true
+            host.layer?.backgroundColor = .clear
+            w.contentView = host
+        }
+        w.setFrame(frame, display: true)
+        w.alphaValue = 0
+        w.orderFrontRegardless()
+        if !attached { attached = LockScreenSpace.shared.add(w) }
+        NSAnimationContext.runAnimationGroup { $0.duration = 0.7; w.animator().alphaValue = 1 }
+        diag("lockscreen: lyrics shown (space=\(attached), lyrics=\(lyrics.status))")
+    }
+
+    private func dismiss() {
+        guard visible, let w = window else { return }
+        visible = false
+        NSAnimationContext.runAnimationGroup({ $0.duration = 0.35; w.animator().alphaValue = 0 }) { [weak self] in
+            guard self?.visible == false else { return }
+            w.orderOut(nil)
+            w.contentView = nil   // نشيل الواجهة حتى ما يضل شي يترسم بالخلفية
+        }
+    }
+}
+
+/// "مساحة" SkyLight خاصة فوق شاشة القفل (مستوى ٤٠٠ = إشعارات شاشة القفل)
+final class LockScreenSpace {
+    static let shared = LockScreenSpace()
+    private typealias MainConnFn = @convention(c) () -> Int32
+    private typealias SpaceCreateFn = @convention(c) (Int32, Int32, Int32) -> Int32
+    private typealias SetLevelFn = @convention(c) (Int32, Int32, Int32) -> Int32
+    private typealias ShowSpacesFn = @convention(c) (Int32, CFArray) -> Int32
+    private typealias AddWindowsFn = @convention(c) (Int32, Int32, CFArray, Int32) -> Void
+
+    private var connection: Int32 = 0
+    private var space: Int32 = 0
+    private var addWindows: AddWindowsFn?
+
+    private init() {
+        guard let h = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight", RTLD_NOW),
+              let mc = dlsym(h, "SLSMainConnectionID"), let sc = dlsym(h, "SLSSpaceCreate"),
+              let sl = dlsym(h, "SLSSpaceSetAbsoluteLevel"), let ss = dlsym(h, "SLSShowSpaces"),
+              let aw = dlsym(h, "SLSSpaceAddWindowsAndRemoveFromSpaces") else {
+            diag("lockscreen: SkyLight symbols missing")
+            return
+        }
+        connection = unsafeBitCast(mc, to: MainConnFn.self)()
+        space = unsafeBitCast(sc, to: SpaceCreateFn.self)(connection, 1, 0)
+        _ = unsafeBitCast(sl, to: SetLevelFn.self)(connection, space, 400)
+        _ = unsafeBitCast(ss, to: ShowSpacesFn.self)(connection, [space] as CFArray)
+        addWindows = unsafeBitCast(aw, to: AddWindowsFn.self)
+        diag("lockscreen: space \(space) ready")
+    }
+
+    /// ينقل النافذة للمساحة (الدالة ما ترجع نتيجة مفيدة — نعتبرها نجحت إذا المساحة موجودة)
+    func add(_ window: NSWindow) -> Bool {
+        guard let addWindows, space != 0 else { return false }
+        addWindows(connection, space, [window.windowNumber] as CFArray, 7)
+        return true
+    }
+}
+
+// MARK: - واجهة شاشة القفل
+
+/// نفس محرك الكلمات مال شاشة Now Playing (ونفس النمط اللي تختاره هناك)، بس بحجم مضغوط بوسط شاشة القفل.
+struct LockLyricsView: View {
+    @ObservedObject var music: NowPlayingMonitor
+    @ObservedObject var lyrics: LyricsStore
+    @ObservedObject var model = NowPlayingModel.shared
+
+    var body: some View {
+        GeometryReader { g in
+            let u = max(min(g.size.width / 1512, 1.3), 0.6)
+            let palette = ArtPalette.extract(from: music.hasTrack ? music.artwork : nil)
+            ZStack {
+                // ظل ناعم ورا الكلام حتى ينقرا على أي خلفية
+                EllipticalGradient(colors: [.black.opacity(0.36), .black.opacity(0.14), .clear],
+                                   center: .center, startRadiusFraction: 0, endRadiusFraction: 0.5)
+                    .frame(width: min(g.size.width, 1150 * u))
+
+                VStack(spacing: 10 * u) {
+                    header(u)
+                    if lyrics.hasLyrics {
+                        LyricsCanvas(lines: lyrics.lines, style: model.style, accent: palette.accent,
+                                     fontScale: u * CGFloat(model.lyricScale), intensity: model.intensityValue,
+                                     token: lyrics.syncToken,
+                                     translations: model.translate ? lyrics.translations : [],
+                                     compact: true,
+                                     clock: { [weak music, weak lyrics] in
+                                         guard let music, let lyrics else { return 0 }
+                                         return lyrics.songTime(music.elapsed())
+                                     },
+                                     onSeek: { _ in }, onShare: { _ in })
+                            .frame(width: min(g.size.width * 0.72, 1040 * u))
+                            .transition(.opacity)
+                    } else {
+                        Spacer()
+                    }
+                }
+                .padding(.top, 6 * u)
+                .animation(.easeInOut(duration: 0.5), value: lyrics.hasLyrics)
+            }
+            .frame(width: g.size.width, height: g.size.height)
+        }
+        .environment(\.colorScheme, .dark)
+        .environment(\.layoutDirection, .leftToRight)
+    }
+
+    private func header(_ u: CGFloat) -> some View {
+        HStack(spacing: 12 * u) {
+            if let art = music.artwork {
+                Image(nsImage: art).resizable().aspectRatio(contentMode: .fill)
+                    .frame(width: 38 * u, height: 38 * u)
+                    .clipShape(RoundedRectangle(cornerRadius: 8 * u, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 8 * u, style: .continuous).strokeBorder(.white.opacity(0.2), lineWidth: 0.5))
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(lyrics.displayTitle.isEmpty ? music.title : lyrics.displayTitle)
+                    .font(.system(size: 15 * u, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.95))
+                Text((lyrics.displayArtist.isEmpty ? music.artist : lyrics.displayArtist).uppercased())
+                    .font(.system(size: 10 * u, weight: .semibold))
+                    .tracking(2)
+                    .foregroundStyle(.white.opacity(0.6))
+            }
+            .lineLimit(1)
+        }
+        .shadow(color: .black.opacity(0.35), radius: 8)
+        .animation(.easeInOut(duration: 0.4), value: lyrics.displayTitle)
+    }
+}
