@@ -759,19 +759,15 @@ struct AlertContent: View {
 struct RecordDot: View {
     let kind: RecordingKind
     var size: CGFloat = 10
-    @State private var breathe = false
 
     var body: some View {
-        let tint: Color = kind == .screen ? .red : .orange
+        let tint: NSColor = kind == .screen ? .systemRed : .systemOrange
         ZStack {
-            // هالة تتوسع وتختفي
+            // هالة تتوسع وتختفي (Core Animation — الباقي ينرسم مرة وحدة)
+            PulseHalo(color: tint.withAlphaComponent(0.35), duration: 1.2, maxScale: 2.1)
             Circle()
-                .fill(tint.opacity(0.35))
-                .scaleEffect(breathe ? 2.1 : 1)
-                .opacity(breathe ? 0 : 1)
-            Circle()
-                .fill(tint)
-                .shadow(color: tint.opacity(0.8), radius: breathe ? 5 : 2)
+                .fill(Color(nsColor: tint))
+                .shadow(color: Color(nsColor: tint).opacity(0.8), radius: 3)
             if kind == .mic {
                 Image(systemName: "mic.fill")
                     .font(.system(size: size * 0.55, weight: .bold))
@@ -779,10 +775,82 @@ struct RecordDot: View {
             }
         }
         .frame(width: size, height: size)
-        .onAppear {
-            guard !Motion.reduced, !Snapshotter.active else { return }
-            withAnimation(.easeOut(duration: 1.2).repeatForever(autoreverses: false)) { breathe = true }
+    }
+}
+
+/// هالة تتوسع وتختفي وتتكرر — بـ Core Animation حتى ما تعيد رسم اللي حواليها كل فريم
+struct PulseHalo: View {
+    let color: NSColor
+    let duration: Double
+    let maxScale: CGFloat
+
+    var body: some View {
+        if Snapshotter.active || Motion.reduced {
+            Circle().fill(Color(nsColor: color))
+        } else {
+            PulseHaloRep(color: color, duration: duration, maxScale: maxScale).allowsHitTesting(false)
         }
+    }
+}
+
+private struct PulseHaloRep: NSViewRepresentable {
+    let color: NSColor
+    let duration: Double
+    let maxScale: CGFloat
+    func makeNSView(context: Context) -> PulseHaloNSView { PulseHaloNSView() }
+    func updateNSView(_ v: PulseHaloNSView, context: Context) { v.configure(color: color, duration: duration, maxScale: maxScale) }
+}
+
+final class PulseHaloNSView: NSView {
+    private let ring = CALayer()
+    private var config: (Double, CGFloat)?
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.masksToBounds = false
+        layer?.addSublayer(ring)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func configure(color: NSColor, duration: Double, maxScale: CGFloat) {
+        ring.backgroundColor = color.cgColor
+        if config?.0 != duration || config?.1 != maxScale {
+            config = (duration, maxScale)
+            animate()
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        ring.frame = bounds
+        ring.cornerRadius = min(bounds.width, bounds.height) / 2
+        CATransaction.commit()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil, ring.animation(forKey: "pulse") == nil { animate() }
+    }
+
+    private func animate() {
+        guard let (duration, maxScale) = config else { return }
+        ring.removeAnimation(forKey: "pulse")
+        let grow = CABasicAnimation(keyPath: "transform.scale")
+        grow.fromValue = 1
+        grow.toValue = maxScale
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 1
+        fade.toValue = 0
+        let g = CAAnimationGroup()
+        g.animations = [grow, fade]
+        g.duration = duration
+        g.repeatCount = .infinity
+        g.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        ring.add(g, forKey: "pulse")
     }
 }
 
@@ -844,15 +912,11 @@ struct RecordingActivity: View {
 /// شارة المكالمة: سماعة خضرا تنبض وجنبها أيقونة التطبيق
 struct CallBadge: View {
     let app: MicApp
-    @State private var ring = false
 
     var body: some View {
         HStack(spacing: 5) {
             ZStack {
-                Circle()
-                    .fill(Color.green.opacity(0.3))
-                    .scaleEffect(ring ? 1.9 : 1)
-                    .opacity(ring ? 0 : 1)
+                PulseHalo(color: NSColor.systemGreen.withAlphaComponent(0.3), duration: 1.4, maxScale: 1.9)
                 Circle().fill(Color.green)
                 Image(systemName: "phone.fill")
                     .font(.system(size: 8, weight: .bold))
@@ -862,10 +926,6 @@ struct CallBadge: View {
             if let icon = app.icon {
                 Image(nsImage: icon).resizable().frame(width: 16, height: 16)
             }
-        }
-        .onAppear {
-            guard !Motion.reduced, !Snapshotter.active else { return }
-            withAnimation(.easeOut(duration: 1.4).repeatForever(autoreverses: false)) { ring = true }
         }
     }
 }

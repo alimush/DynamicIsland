@@ -272,6 +272,30 @@ enum Snapshotter {
             }
             if let st = LyricStyle(rawValue: parts2.count > 1 ? parts2[1] : "") { NowPlayingModel.shared.style = st }
             NowPlayingModel.shared.vinyl = parts2.contains("vinyl")
+            if let th = parts2.compactMap({ NPTheme(rawValue: $0) }).first { NowPlayingModel.shared.theme = th } else { NowPlayingModel.shared.theme = .aurora }
+            if let fo = parts2.compactMap({ LyricFont(rawValue: $0) }).first { NowPlayingModel.shared.lyricFont = fo } else { NowPlayingModel.shared.lyricFont = .system }
+            NowPlayingModel.shared.depthBlur = parts2.contains("blur")
+            NowPlayingModel.shared.intensity = parts2.contains("calm") ? 0 : 2
+            // (تجربة) أغنية وهمية: ١٢٠ BPM، بداية هادية، وانفجار بالثانية ١٢
+            if ProcessInfo.processInfo.environment["BENCH_GROOVE"] != nil {
+                let t0 = Date()
+                var tick = 0
+                let gt = Timer(timeInterval: 1.0 / 24, repeats: true) { _ in
+                    tick += 1
+                    let t = Date().timeIntervalSince(t0)
+                    let loud = t > 12
+                    let beat = tick % 12 == 0
+                    let phase = Double(tick % 12) / 12
+                    let kick = Float(max(0, 1 - phase * 3))
+                    let base: Float = loud ? 0.75 : 0.22
+                    var bands = (0..<7).map { i in min(1, base + Float(sin(t * 3 + Double(i))) * 0.12) }
+                    bands[0] = min(1, base + kick * 0.5); bands[1] = min(1, base + kick * 0.4)
+                    if tick % 6 == 3 { bands[5] = 0.95; bands[6] = 0.9 }
+                    Groove.shared.pulse(bands: bands, bass: (bands[0] + bands[1]) / 2, beat: beat)
+                }
+                RunLoop.main.add(gt, forMode: .common)
+                keep.append(gt)
+            }
             if parts2.contains("card") {
                 // بطاقة المشاركة → ملف
                 if let out = ProcessInfo.processInfo.environment["BENCH_SHOT"],
@@ -305,6 +329,7 @@ enum Snapshotter {
             let size = parts2.contains("small") ? NSSize(width: 940, height: 580) : NSSize(width: 1512, height: 982)
             np.benchFrame = NSRect(x: -4000, y: 200, width: size.width, height: size.height)
             np.open(from: nil)
+            if parts2.contains("idle") { NowPlayingModel.shared.idleMode = true }
             keep.append(contentsOf: [np as AnyObject, lyr as AnyObject])
             if let out = ProcessInfo.processInfo.environment["BENCH_SHOT"] {
                 let delays = (ProcessInfo.processInfo.environment["BENCH_DELAYS"] ?? "2.2,4.4").split(separator: ",").compactMap { Double($0) }

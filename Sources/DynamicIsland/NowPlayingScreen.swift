@@ -36,6 +36,18 @@ final class NowPlayingModel: ObservableObject {
     @Published var vinyl: Bool { didSet { UserDefaults.standard.set(vinyl, forKey: "np.vinyl") } }
     /// ٠ هادئ / ١ متوسط / ٢ قوي
     @Published var intensity: Int { didSet { UserDefaults.standard.set(intensity, forKey: "np.intensity") } }
+    /// ثيم الصفحة (ألوان، حبيبات، شكل الجزيئات)
+    @Published var theme: NPTheme { didSet { UserDefaults.standard.set(theme.rawValue, forKey: "np.theme") } }
+    /// خط الكلمات
+    @Published var lyricFont: LyricFont { didSet { UserDefaults.standard.set(lyricFont.rawValue, forKey: "np.font") } }
+    /// انعكاس الغلاف
+    @Published var reflection: Bool { didSet { UserDefaults.standard.set(reflection, forKey: "np.reflection") } }
+    /// الأسطر البعيدة تتضبب
+    @Published var depthBlur: Bool { didSet { UserDefaults.standard.set(depthBlur, forKey: "np.depthBlur") } }
+    /// الشاشة طلعت لحالها (وضع الاستراحة) → نعرض ساعة
+    @Published var idleMode = false
+    /// تحترم "تقليل الحركة" مال النظام (تطفي مؤثرات الإيقاع)
+    @Published var respectReduceMotion: Bool { didSet { UserDefaults.standard.set(respectReduceMotion, forKey: "np.respectReduceMotion") } }
     /// مكان الغلاف قبل الفتح (وبعد الإغلاق) — بإحداثيات النافذة من فوق-يسار
     var originRect = CGRect.zero
     private var toastWork: DispatchWorkItem?
@@ -47,6 +59,11 @@ final class NowPlayingModel: ObservableObject {
         translate = d.bool(forKey: "np.translate")
         lyricScale = d.object(forKey: "np.lyricScale") as? Double ?? 1
         intensity = d.object(forKey: "np.intensity") as? Int ?? 1
+        theme = NPTheme(rawValue: d.string(forKey: "np.theme") ?? "") ?? .aurora
+        lyricFont = LyricFont(rawValue: d.string(forKey: "np.font") ?? "") ?? .system
+        reflection = d.object(forKey: "np.reflection") as? Bool ?? true
+        depthBlur = d.bool(forKey: "np.depthBlur")
+        respectReduceMotion = d.bool(forKey: "np.respectReduceMotion")
     }
 
     var intensityValue: Double { [0.3, 0.65, 1.0][min(max(intensity, 0), 2)] }
@@ -124,6 +141,7 @@ final class NowPlayingScreen {
         }
         diag("nowplaying: idle → auto open")
         open(from: nil)
+        model.idleMode = true
         autoOpenedAt = Date()
         autoWatch?.invalidate()
         autoWatch = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] t in
@@ -188,6 +206,7 @@ final class NowPlayingScreen {
         guard isOpen, let w = window else { return }
         isOpen = false
         autoOpenedAt = nil
+        model.idleMode = false
         autoWatch?.invalidate()
         model.cardPreview = nil
         hideWork?.cancel()
@@ -263,6 +282,9 @@ final class NowPlayingScreen {
         case 9: model.vinyl.toggle(); model.flash(model.vinyl ? "Vinyl" : "Cover")              // V
         case 3: toggleMode()                                                // F
         case 14: model.intensity = (model.intensity + 1) % 3; model.flash("Effects: \(model.intensityName)")  // E
+        case 46: model.theme = model.theme.next; model.flash("Theme: \(model.theme.title)")                  // M
+        case 5: model.lyricFont = model.lyricFont.next; model.flash("Font: \(model.lyricFont.title)")       // G
+        case 11: model.depthBlur.toggle(); model.flash(model.depthBlur ? "Depth blur on" : "Depth blur off")  // B
         case 17: toggleTranslation()                                        // T
         case 1: share(line: nil)                                            // S
         case 27: model.resize(-0.1)                                         // -
@@ -356,6 +378,9 @@ struct NowPlayingView: View {
     let onToggleMode: () -> Void
     let onShare: (Int?) -> Void
     @State private var tilt = CGSize.zero
+    @ObservedObject private var groove = Groove.shared
+    /// كرت "أغنية جديدة"
+    @State private var songCard: String?
 
     private static let heroSpring = Animation.spring(response: 0.62, dampingFraction: 0.8)
 
@@ -367,7 +392,8 @@ struct NowPlayingView: View {
             let shown = model.shown
             ZStack(alignment: .topLeading) {
                 LiveBackground(image: art, palette: palette, intensity: model.intensityValue,
-                               burstCenter: CGPoint(x: L.art.midX / max(g.size.width, 1), y: L.art.midY / max(g.size.height, 1)))
+                               burstCenter: CGPoint(x: L.art.midX / max(g.size.width, 1), y: L.art.midY / max(g.size.height, 1)),
+                               theme: model.theme, bpm: groove.bpm)
                     .opacity(shown ? 1 : 0)
                     .animation(.easeOut(duration: shown ? 0.55 : 0.4), value: shown)
 
@@ -387,7 +413,8 @@ struct NowPlayingView: View {
                                  onAnchor: { [weak music, weak lyrics, weak model] i in
                                      guard let music, let lyrics else { return }
                                      model?.flash(lyrics.anchor(line: i, elapsed: music.elapsed()))
-                                 })
+                                 },
+                                 font: model.lyricFont, depthBlur: model.depthBlur)
                         .frame(width: L.lyrics.width, height: L.lyrics.height)
                         .position(x: L.lyrics.midX, y: L.lyrics.midY)
                         .opacity(shown ? 1 : 0)
@@ -407,11 +434,22 @@ struct NowPlayingView: View {
                 hero(L, art: art)
                 info(L, accent: Color(nsColor: palette.accent))
                 controls(L, accent: Color(nsColor: palette.accent))
+                cornerInfo(L)
                 topBar(L)
+                songChange(g.size, accent: Color(nsColor: palette.accent))
                 toast(g.size)
                 cardPreview(g.size)
             }
             .animation(.easeInOut(duration: 0.5), value: lyrics.hasLyrics)
+            // أغنية جديدة → كرت صغير تحت
+            .onChange(of: music.title) { old, new in
+                guard model.shown, !old.isEmpty, !new.isEmpty, old != new else { return }
+                let artist = music.artist.isEmpty ? "" : " — \(music.artist)"
+                withAnimation(.spring(response: 0.5, dampingFraction: 0.8)) { songCard = new + artist }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3.2) {
+                    if songCard == new + artist { withAnimation(.easeInOut(duration: 0.4)) { songCard = nil } }
+                }
+            }
         }
         .modifier(LyricsTranslator(lyrics: lyrics, enabled: model.translate && model.shown))
         .clipShape(RoundedRectangle(cornerRadius: model.floating ? 22 : 0, style: .continuous))
@@ -452,7 +490,8 @@ struct NowPlayingView: View {
                     // الغلاف نفسه: طبقة Core Animation بالدقة الكاملة (واضح) وينبض ويه الضربة
                     if let art {
                         CoverArt(image: art, corner: shown ? 0.06 : 0.2, shadow: shown, intensity: model.intensityValue,
-                                 glow: ArtPalette.extract(from: art).blobs.first ?? .clear)
+                                 glow: ArtPalette.extract(from: art).blobs.first ?? .clear,
+                                 reflection: model.reflection)
                     }
                 }
                 .overlay {
@@ -477,7 +516,7 @@ struct NowPlayingView: View {
         .rotation3DEffect(.degrees(Double(tilt.width) * 7), axis: (x: 0, y: 1, z: 0), perspective: 0.6)
         .contentShape(Rectangle())
         .onContinuousHover { phase in
-            guard shown, !Motion.reduced, !model.vinyl else { return }
+            guard shown, !Motion.screenReduced, !model.vinyl else { return }
             switch phase {
             case .active(let p):
                 tilt = CGSize(width: (p.x / max(rect.width, 1) - 0.5) * 2, height: (p.y / max(rect.height, 1) - 0.5) * 2)
@@ -495,6 +534,8 @@ struct NowPlayingView: View {
         .animation(.easeInOut(duration: 0.5), value: art.map(ObjectIdentifier.init))
         .help("Click to play / pause")
     }
+
+    private var reflectionOn: Bool { model.reflection && !model.vinyl && music.artwork != nil }
 
     // MARK: الاسم والفنان
 
@@ -519,8 +560,10 @@ struct NowPlayingView: View {
         .frame(width: max(L.art.width + 120 * u, 260))
         .shadow(color: .black.opacity(0.3), radius: 8)
         .id(music.title)
-        .transition(.opacity)
-        .position(x: L.art.midX, y: L.art.maxY + 58 * u)
+        .transition(.asymmetric(
+            insertion: .modifier(active: BlurFade(active: true), identity: BlurFade(active: false)).combined(with: .offset(y: 16)),
+            removal: .opacity.combined(with: .offset(y: -10))))
+        .position(x: L.art.midX, y: L.art.maxY + (reflectionOn ? 80 : 58) * u)
         .opacity(shown ? 1 : 0)
         .offset(y: shown ? 0 : 18)
         .animation(.spring(response: 0.55, dampingFraction: 0.85).delay(shown ? 0.28 : 0), value: shown)
@@ -547,7 +590,7 @@ struct NowPlayingView: View {
                     .frame(width: max(190 * u, 150), height: max(24 * u, 20))
             }
         }
-        .position(x: L.art.midX, y: L.art.maxY + 196 * u)
+        .position(x: L.art.midX, y: L.art.maxY + (reflectionOn ? 214 : 196) * u)
         .opacity(visible ? 1 : 0)
         .offset(y: visible ? 0 : 10)
         .allowsHitTesting(visible)
@@ -586,6 +629,10 @@ struct NowPlayingView: View {
                                  help: "Arabic translation  (T)") { onTranslate() }
                 IslandIconButton(symbol: "square.and.arrow.up", size: 30, iconSize: 12, help: "Copy a card of this line  (S)") { onShare(nil) }
             }
+            IslandIconButton(symbol: "paintpalette.fill", size: 30, iconSize: 12, help: "Theme: \(model.theme.title)  (M)") {
+                model.theme = model.theme.next
+                model.flash("Theme: \(model.theme.title)")
+            }
             IslandIconButton(symbol: "opticaldisc.fill", size: 30, iconSize: 12, help: "Vinyl / Cover  (V)") {
                 model.vinyl.toggle()
             }
@@ -607,6 +654,78 @@ struct NowPlayingView: View {
         .offset(y: visible ? 0 : -8)
         .allowsHitTesting(visible)
         .animation(.easeInOut(duration: 0.3), value: visible)
+    }
+
+    // MARK: الزاوية: ساعة (وضع الاستراحة) + سرعة الأغنية
+
+    private func cornerInfo(_ L: NPLayout) -> some View {
+        let u = L.u
+        return VStack(alignment: .leading, spacing: 8 * u) {
+            if model.idleMode {
+                TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                    VStack(alignment: .leading, spacing: 2 * u) {
+                        Text(ctx.date, format: .dateTime.hour(.defaultDigits(amPM: .omitted)).minute())
+                            .font(.system(size: 64 * u, weight: .thin, design: .rounded).monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.9))
+                            .contentTransition(.numericText())
+                        Text(ctx.date, format: .dateTime.weekday(.wide).day().month(.wide))
+                            .font(.system(size: 15 * u, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.6))
+                    }
+                    .shadow(color: .black.opacity(0.3), radius: 10)
+                }
+                .transition(.opacity.combined(with: .offset(y: -10)))
+            }
+            if let bpm = groove.bpm, model.controlsVisible || model.idleMode {
+                HStack(spacing: 5) {
+                    Image(systemName: "metronome.fill").font(.system(size: 10, weight: .bold))
+                    Text("\(bpm) BPM").font(.islandDigits(11))
+                        .contentTransition(.numericText(value: Double(bpm)))
+                }
+                .foregroundStyle(.white.opacity(0.7))
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .background(Capsule().fill(.black.opacity(0.28)))
+                .overlay(Capsule().strokeBorder(.white.opacity(0.08), lineWidth: 0.5))
+                .transition(.opacity)
+                .help("Song tempo — the background moves at this pace")
+            }
+        }
+        .padding(.leading, 28 * u)
+        .padding(.top, model.floating ? 18 : 48)
+        .opacity(model.shown ? 1 : 0)
+        .animation(.easeInOut(duration: 0.35), value: model.controlsVisible)
+        .animation(.easeInOut(duration: 0.4), value: groove.bpm)
+        .animation(.easeInOut(duration: 0.5), value: model.idleMode)
+        .allowsHitTesting(false)
+    }
+
+    /// أغنية جديدة: كرت صغير يطلع تحت ويختفي
+    @ViewBuilder private func songChange(_ size: CGSize, accent: Color) -> some View {
+        ZStack {
+            if let text = songCard {
+                HStack(spacing: 10) {
+                    if let art = music.artwork {
+                        Image(nsImage: art).resizable().aspectRatio(contentMode: .fill)
+                            .frame(width: 34, height: 34)
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("NOW PLAYING").font(.system(size: 9.5, weight: .bold)).tracking(1.5).foregroundStyle(accent)
+                        Text(text).font(.system(size: 13, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
+                    }
+                }
+                .padding(.leading, 8).padding(.trailing, 16).padding(.vertical, 8)
+                .background(Capsule().fill(.black.opacity(0.45)))
+                .overlay(Capsule().strokeBorder(accent.opacity(0.35), lineWidth: 1))
+                .shadow(color: .black.opacity(0.35), radius: 16, y: 6)
+                .frame(maxWidth: min(size.width * 0.6, 520))
+                .transition(.asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.9)),
+                                        removal: .opacity.combined(with: .offset(y: 12))))
+            }
+        }
+        .frame(width: size.width)
+        .position(x: size.width / 2, y: size.height - 96)
+        .allowsHitTesting(false)
     }
 
     private func onTranslate() {

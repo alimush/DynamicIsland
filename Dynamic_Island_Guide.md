@@ -224,15 +224,49 @@ Opens when you click the song cover in the open island (an expand arrow appears 
 
 ### Live background
 - Its colors are **taken from the cover itself**: 4 color blobs drift slowly over a blurred, breathing copy of the cover.
-- Light film grain, an edge vignette, and floating light particles.
-- **With the beat:** the whole background swells with the bass, and on every hit it punches forward and shakes for a moment (like a camera), and a burst of particles comes out around the cover.
+- Light film grain, an edge vignette, and floating particles (their shape depends on the theme).
+
+### The whole page moves with the music
+The app listens to the song (on your Mac) and splits it into bass, the singer's voice, highs (hi-hats/cymbals), overall energy and tempo. Every part of the page reacts to a different piece:
+
+| Effect | What it follows |
+|---|---|
+| **Color blobs** | Each blob listens to something different: one to the bass, one to the voice, one to the highs, one to the energy — so the background "dances" instead of moving as one block |
+| **Breathing and punch** | The whole background swells with the bass, and on every hit it punches forward and shakes for a moment (like a camera) |
+| **Ripples** | On every strong bass hit, a soft ring of light spreads out from the cover across the screen |
+| **Light rays** | Slowly rotating rays behind the cover that brighten with the bass |
+| **Sparkles** | Tiny flashes at random spots on every hi-hat |
+| **Sound horizon** | Two soft waves (like an aurora) along the bottom of the screen, rising and falling with the frequencies |
+| **Mood colors** | Calm sections turn darker and softer; energetic sections brighter and more saturated |
+| **Drop** | When a song builds up and then "drops", a much bigger effect: strong zoom, a flash in the cover's color, three rings in a row, and a big burst of particles |
+| **Glitch** | On a drop, cyan/magenta stripes flicker for a moment (Strong effects only) |
+| **Tempo (BPM)** | The song's speed is detected; the background and particles move at its pace, and the BPM shows in the top-left corner |
+| **Particle bursts** | On strong hits, particles burst out around the cover |
+
+- **E** sets the strength (Calm / Medium / Strong). Calm stays subtle; the biggest effects only appear on Strong.
+- **Reduce Motion:** if it's on in macOS (Accessibility), this screen still shows the effects by default because you asked for them. Turn on **Follow Reduce Motion** in Settings to calm them. The island itself always respects it.
+
+### Themes (M)
+| Theme | Look | Particles |
+|---|---|---|
+| **Aurora** | Soft flowing colors (default) | Light dots |
+| **Neon** | Vivid colors, strong glow | Stars |
+| **Film** | Grain, strong vignette, warm and desaturated | Dust |
+| **Midnight** | Dark and elegant | Small stars |
+| **Sunset** | Warm oranges and pinks | Petals |
 
 ### Cover
 - Shown at full resolution with a glow in its own color underneath, and a small pulse on every beat.
+- A soft **reflection** under it, like a glass floor (can be turned off in Settings).
 - Tilts in 3D with the mouse, with a moving shine.
 - Surrounded by a **ring of audio bars** that follows its shape, and a halo that pulses with the bass.
 - Click: play / pause. When paused it shrinks slightly.
-- **V — vinyl mode:** turns into a spinning black record (the cover as its label) that stops in place when the song pauses.
+- **V — vinyl mode:** turns into a spinning black record (the cover as its label) that stops in place when the song pauses. A **tonearm** lowers onto the record when it plays and lifts when it pauses.
+
+### Song changes
+- The old cover fades out while the colors morph smoothly to the new song.
+- The title and artist slide in with a soft blur.
+- A small **"NOW PLAYING"** card with the cover and name rises at the bottom and disappears after 3 seconds.
 
 ### Lyrics: 5 styles (L)
 | Style | Look |
@@ -245,10 +279,20 @@ Opens when you click the song cover in the open island (an expand arrow appears 
 
 In every style: Arabic reads right-to-left (and the fill runs from the right), breathing dots show during instrumental breaks, and all motion freezes when the song pauses.
 
+**The lyrics react to the music too:**
+- A glow behind the current line gets stronger with the singer's voice.
+- The current line does a small bounce on strong bass hits.
+- The other lines sway gently (Flow style), each at its own pace.
+
+**Fonts (G):** Bold (default), Rounded, Serif (elegant) and Condensed (poster-like).
+
+**Depth blur (B):** lines further from the current one blur progressively, like Apple Music. Off by default because it uses a bit more power.
+
 ### Controls (hide themselves after 3 seconds)
 - **Waveform progress bar:** the part you've heard is drawn from the song's real audio. Drag it to seek.
 - Previous / play / next, and a volume slider.
-- **Top bar:** lyric style, sync adjust (− / + / ✋), translation 💬, share card ⬆️, vinyl, effects strength ✨, floating window, close.
+- **Top bar:** lyric style, sync adjust (− / + / ✋), translation 💬, share card ⬆️, theme 🎨, vinyl, effects strength ✨, floating window, close.
+- **Top-left corner:** the song's BPM (and the clock in idle mode).
 
 ### Shortcuts
 | Key | Action |
@@ -259,6 +303,9 @@ In every style: Arabic reads right-to-left (and the fill runs from the right), b
 | V | Vinyl / cover |
 | F | Full screen / floating window |
 | E | Effects strength (calm / medium / strong) |
+| M | Theme |
+| G | Lyrics font |
+| B | Depth blur on / off |
 | T | Arabic translation |
 | S | Share card for the current line |
 | - and = | Smaller / larger lyrics |
@@ -282,6 +329,7 @@ In every style: Arabic reads right-to-left (and the fill runs from the right), b
 
 ### Idle mode
 - If the Mac sits untouched for 2 minutes while music plays, the screen opens by itself and closes as soon as you move.
+- A large clock and the date appear in the top-left corner, like a screensaver.
 - It won't open if the sound comes from a browser that's the app in front (so it doesn't cover a video you're watching).
 
 ---
@@ -346,7 +394,19 @@ From ⚙️ in the open island: a glass window with a small animated preview of 
 | Open on hover | ❌ | Opens without clicking |
 | Launch at login | — | Start with the Mac |
 
-**Now Playing options** (apply to the screen and the lock screen): lyric style, effects strength, lyric size (S / M / L / XL), and Arabic translation.
+**Now Playing options** (apply to the screen and the lock screen):
+
+| Option | Choices |
+|---|---|
+| Theme | Aurora / Neon / Film / Midnight / Sunset |
+| Lyrics style | Flow / Kinetic / Constellation / Minimal / Beat |
+| Effects | Calm / Medium / Strong |
+| Lyrics font | Bold / Rounded / Serif / Condensed |
+| Lyrics size | S / M / L / XL |
+| Arabic translation | On / off |
+| Cover reflection | On (default) / off |
+| Follow Reduce Motion | Off (default) — on calms the beat effects when Reduce Motion is on in macOS |
+| Depth blur | Off (default) / on |
 
 ---
 
@@ -404,8 +464,9 @@ From ⚙️ in the open island: a glass window with a small animated preview of 
 | `ArtworkUpgrader.swift` | The sharp cover |
 | `AudioPulse.swift` | Audio analysis (FFT): beat, bass, sync features |
 | `NowPlayingScreen.swift` | The Now Playing screen and its controls |
-| `LiveBackground.swift` | Live background, cover, ring, vinyl |
-| `LyricsCanvas.swift` | The lyrics engine (5 styles) in Core Animation |
+| `Groove.swift` | Turns the audio into "feel": bass, voice, highs, mood, drops, BPM — plus themes, fonts and particle shapes |
+| `LiveBackground.swift` | Live background and its beat effects (ripples, rays, horizon, sparkles, drop, glitch), cover with reflection, ring, vinyl with tonearm |
+| `LyricsCanvas.swift` | The lyrics engine (5 styles, 4 fonts, voice glow, beat bounce, depth blur) in Core Animation |
 | `Lyrics.swift` | Fetching lyrics, title cleaning, manual sync, lock screen |
 | `LyricAligner.swift` | Automatic sync (audio analysis + heard-word matching) |
 | `LyricListener.swift` | Listening to lyrics (on-device SpeechAnalyzer) |
@@ -429,11 +490,12 @@ From ⚙️ in the open island: a glass window with a small animated preview of 
 | Idle | ~0.3% |
 | Song playing (beat-reactive bars) | ~2–4% |
 | Island open | ~1% |
-| Now Playing screen (any style) | ~1% with no audio, 4–10% with a song |
+| Now Playing screen (any style) | ~1% with no audio, ~4–5% with all beat effects on Strong |
 | Lock-screen lyrics | ~2–4% |
 | Listening for lyrics | ~3% (system service) |
+| Call / recording indicator | Near zero (the pulse runs in Core Animation) |
 
-Why it's light: all continuous motion is Core Animation, updates only publish what actually changed, and the heavy parts (analysis, camera, listening) only run when needed.
+Why it's light: all continuous motion is Core Animation, updates only publish what actually changed (for example brightness and volume — macOS sends many brightness notifications that used to redraw the whole island), and the heavy parts (analysis, camera, listening) only run when needed.
 
 ---
 
@@ -456,6 +518,8 @@ Why it's light: all continuous motion is Core Animation, updates only publish wh
 - Idle mode.
 - Dark mode / Night Shift / keyboard backlight.
 - The cover after seeking, since the fix.
+- The beat effects with real music (checked with a synthetic 120-BPM song, where the drop was detected on time).
+- The "NOW PLAYING" card when the song changes.
 
 ---
 
@@ -469,6 +533,7 @@ Why it's light: all continuous motion is Core Animation, updates only publish wh
 | No lyrics | The song is a mix/remix or the version doesn't match — "No synced lyrics for this version" appears |
 | Lyrics out of time with the audio | Wait 10–20 seconds for auto-sync, or ⌥-click the line being sung |
 | Bars don't follow the beat | System Audio Recording permission |
+| The Now Playing page doesn't react to the music | Effects set to Calm? Or **Follow Reduce Motion** is on while Reduce Motion is on in macOS |
 | No weather | Internet, or Weather is turned off |
 | Permissions reset after every build | The "DynamicIsland Local Signing" certificate must exist and be trusted |
 
@@ -491,7 +556,13 @@ Renders ~35 states: music, notifications, reply, copy, charging, headphones, rec
 ```bash
 .build/release/DynamicIsland --bench screen-flow
 ```
-Examples: `open`, `music`, `intro`, `screen-kinetic`, `screen-beat-vinyl`, `screen-flow-tr`, `screen-flow-lock`. With `BENCH_SHOT=/path` it saves screenshots.
+Examples: `open`, `music`, `intro`, `screen-kinetic`, `screen-beat-vinyl`, `screen-flow-tr`, `screen-flow-lock`. Theme and font names can be added (e.g. `screen-flow-neon-serif`), plus `idle`, `blur` and `calm`. With `BENCH_SHOT=/path` it saves screenshots.
+
+- **Synthetic song** (to test the beat effects without music):
+```bash
+BENCH_GROOVE=1 .build/release/DynamicIsland --bench screen-flow
+```
+Feeds the screen a fake 120-BPM song: quiet for 12 seconds, then a drop.
 
 - **`tools/ReplyTester`:** a test app that sends a notification with a reply field (like WhatsApp) to test replying from the island.
 

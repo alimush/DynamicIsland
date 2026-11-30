@@ -181,7 +181,7 @@ final class SettingsWindow {
 
     static func show() {
         if window == nil {
-            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 980),
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 1040),
                              styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
             w.titlebarAppearsTransparent = true
             w.titleVisibility = .hidden
@@ -307,13 +307,20 @@ struct SettingsView: View {
                 .padding(.bottom, 18)
             }
         }
-        .frame(width: 460, height: 980)
+        .frame(width: 460, height: 1040)
         .environment(\.layoutDirection, .leftToRight)
     }
 
     /// خيارات شاشة Now Playing (نفسها تنطبق على شاشة القفل)
     private var nowPlayingOptions: some View {
         VStack(spacing: 0) {
+            option("paintpalette.fill", .orange, "Theme") {
+                Picker("", selection: $np.theme) {
+                    ForEach(NPTheme.allCases, id: \.self) { Text($0.title).tag($0) }
+                }
+                .labelsHidden().frame(width: 150)
+            }
+            Divider().padding(.leading, 56)
             option("textformat.size", .purple, "Lyrics style") {
                 Picker("", selection: $np.style) {
                     ForEach(LyricStyle.allCases, id: \.self) { Text($0.title).tag($0) }
@@ -328,6 +335,13 @@ struct SettingsView: View {
                 .pickerStyle(.segmented).labelsHidden().frame(width: 190)
             }
             Divider().padding(.leading, 56)
+            option("character", .indigo, "Lyrics font") {
+                Picker("", selection: $np.lyricFont) {
+                    ForEach(LyricFont.allCases, id: \.self) { Text($0.title).tag($0) }
+                }
+                .labelsHidden().frame(width: 150)
+            }
+            Divider().padding(.leading, 56)
             option("textformat", .teal, "Lyrics size") {
                 Picker("", selection: $np.lyricScale) {
                     Text("S").tag(0.85); Text("M").tag(1.0); Text("L").tag(1.2); Text("XL").tag(1.4)
@@ -337,6 +351,20 @@ struct SettingsView: View {
             Divider().padding(.leading, 56)
             row(symbol: "character.bubble.fill", tint: .blue, title: "Arabic translation",
                 detail: "Under each line, translated on your Mac", isOn: $np.translate)
+                .padding(.horizontal, 12).padding(.vertical, 9)
+            Divider().padding(.leading, 56)
+            row(symbol: "square.on.square.dashed", tint: .cyan, title: "Cover reflection",
+                detail: "A soft mirror under the cover", isOn: $np.reflection)
+                .padding(.horizontal, 12).padding(.vertical, 9)
+            Divider().padding(.leading, 56)
+            row(symbol: "figure.walk.motion", tint: .pink, title: "Follow Reduce Motion",
+                detail: Motion.reduced ? "Reduce Motion is on in your Mac — turn this on to calm the effects"
+                                       : "Turns off beat effects when Reduce Motion is on in macOS",
+                isOn: $np.respectReduceMotion)
+                .padding(.horizontal, 12).padding(.vertical, 9)
+            Divider().padding(.leading, 56)
+            row(symbol: "aqi.medium", tint: .gray, title: "Depth blur",
+                detail: "Lines further from the current one blur (uses a bit more power)", isOn: $np.depthBlur)
                 .padding(.horizontal, 12).padding(.vertical, 9)
         }
         .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.quaternary.opacity(0.6)))

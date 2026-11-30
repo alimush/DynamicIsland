@@ -71,18 +71,19 @@ final class VolumeMonitor: ObservableObject {
         var transport = UInt32(0)
         var size = UInt32(MemoryLayout<UInt32>.size)
         AudioObjectGetPropertyData(device, &transAddr, 0, nil, &size, &transport)
-        isBuiltIn = transport == kAudioDeviceTransportTypeBuiltIn
+        let builtIn = transport == kAudioDeviceTransportTypeBuiltIn
+        if builtIn != isBuiltIn { isBuiltIn = builtIn }
 
         var nameAddr = AudioObjectPropertyAddress(mSelector: kAudioObjectPropertyName,
                                                   mScope: kAudioObjectPropertyScopeGlobal,
                                                   mElement: kAudioObjectPropertyElementMain)
         var name: Unmanaged<CFString>?
         size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        var newName = ""
         if AudioObjectGetPropertyData(device, &nameAddr, 0, nil, &size, &name) == noErr, let n = name {
-            deviceName = n.takeRetainedValue() as String
-        } else {
-            deviceName = ""
+            newName = n.takeRetainedValue() as String
         }
+        if newName != deviceName { deviceName = newName }
     }
 
     /// أيقونة جهاز الإخراج (AirPods / سماعات / سماعات الماك)
@@ -101,16 +102,18 @@ final class VolumeMonitor: ObservableObject {
 
     private func read() {
         var v = Float32(0), size = UInt32(MemoryLayout<Float32>.size)
-        isAvailable = AudioObjectHasProperty(device, &volumeAddr)
+        // ننشر بس اللي تغيّر (كل نشر يعيد رسم الجزيرة)
+        let ok = AudioObjectHasProperty(device, &volumeAddr)
             && AudioObjectGetPropertyData(device, &volumeAddr, 0, nil, &size, &v) == noErr
-        volume = v
+        if ok != isAvailable { isAvailable = ok }
+        if abs(v - volume) >= 0.001 { volume = v }
         var m = UInt32(0); size = UInt32(MemoryLayout<UInt32>.size)
+        var muted = false
         if AudioObjectHasProperty(device, &muteAddr),
            AudioObjectGetPropertyData(device, &muteAddr, 0, nil, &size, &m) == noErr {
-            isMuted = m != 0
-        } else {
-            isMuted = false
+            muted = m != 0
         }
+        if muted != isMuted { isMuted = muted }
     }
 
     func setVolume(_ value: Float) {
@@ -186,8 +189,10 @@ final class BrightnessMonitor: ObservableObject {
     private func read() {
         guard let getFn else { return }
         var b: Float = 0
-        isAvailable = getFn(display, &b) == 0
-        brightness = b
+        let ok = getFn(display, &b) == 0
+        // ننشر بس لو تغيّر فعلاً — النظام يبعث إشعارات كثيرة (السطوع التلقائي) وكل نشر يعيد رسم الجزيرة
+        if ok != isAvailable { isAvailable = ok }
+        if abs(b - brightness) >= 0.002 { brightness = b }
     }
 
     private func changed() {

@@ -570,7 +570,7 @@ struct LockLyricsView: View {
                                          guard let music, let lyrics else { return 0 }
                                          return lyrics.songTime(music.elapsed())
                                      },
-                                     onSeek: { _ in }, onShare: { _ in })
+                                     onSeek: { _ in }, onShare: { _ in }, font: model.lyricFont)
                             .frame(width: min(g.size.width * 0.72, 1040 * u))
                             .transition(.opacity)
                     } else {

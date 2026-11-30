@@ -79,9 +79,13 @@ struct LyricsCanvas: NSViewRepresentable {
     let onShare: (Int) -> Void
     /// ⌥ + ضغطة على سطر → "هذا السطر ينغنّى هسه" (ضبط التزامن)
     var onAnchor: (Int) -> Void = { _ in }
+    var font: LyricFont = .system
+    /// الأسطر البعيدة تتضبب بالتدريج
+    var depthBlur = false
 
     func makeNSView(context: Context) -> LyricsCanvasNSView { LyricsCanvasNSView() }
     func updateNSView(_ v: LyricsCanvasNSView, context: Context) {
+        v.setLook(font: font, depthBlur: depthBlur)
         v.configure(lines: lines, style: style, accent: accent, fontScale: fontScale, intensity: intensity,
                     token: token, translations: translations, compact: compact,
                     clock: clock, onSeek: onSeek, onShare: onShare)
@@ -89,7 +93,7 @@ struct LyricsCanvas: NSViewRepresentable {
     }
 }
 
-final class LyricsCanvasNSView: NSView, PulseReceiver {
+final class LyricsCanvasNSView: NSView, GrooveReceiver {
     private var lines: [LyricLine] = []
     private var style = LyricStyle.flow
     private var accent = NSColor.white
@@ -102,6 +106,10 @@ final class LyricsCanvasNSView: NSView, PulseReceiver {
     var onAnchor: (Int) -> Void = { _ in }
     private var translations: [String] = []
     private var compact = false
+    private var fontKind = LyricFont.system
+    private var depthBlur = false
+    /// توهج ورا السطر الحالي يقوى ويه صوت المغني
+    private let voiceGlow = CALayer()
 
     /// السطر الحالي (للمشاركة)
     var currentLine: Int? { current.flatMap { $0 >= 0 ? $0 : nil } }
@@ -162,7 +170,11 @@ final class LyricsCanvasNSView: NSView, PulseReceiver {
         }
         dots.bounds = CGRect(x: 0, y: 0, width: 46, height: 12)
         dots.opacity = 0
-        AudioPulse.shared.add(self)
+        voiceGlow.shadowOffset = .zero
+        voiceGlow.shadowRadius = 34
+        voiceGlow.shadowOpacity = 0
+        layerUsesCoreImageFilters = true
+        Groove.shared.add(self)
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -170,6 +182,14 @@ final class LyricsCanvasNSView: NSView, PulseReceiver {
     deinit { timer?.invalidate() }
 
     // MARK: إعداد
+
+    func setLook(font: LyricFont, depthBlur: Bool) {
+        guard font != fontKind || depthBlur != self.depthBlur else { return }
+        let fontChanged = font != fontKind
+        fontKind = font
+        self.depthBlur = depthBlur
+        if fontChanged { reload() } else if usesFlow, current != nil { applyFlow(animated: true) }
+    }
 
     func configure(lines: [LyricLine], style: LyricStyle, accent: NSColor, fontScale: CGFloat, intensity: Double,
                    token: Int, translations: [String], compact: Bool,
@@ -232,6 +252,8 @@ final class LyricsCanvasNSView: NSView, PulseReceiver {
         CATransaction.setDisableActions(true)
         stage.sublayers?.forEach { $0.removeFromSuperlayer() }
         stage.transform = CATransform3DIdentity
+        stage.addSublayer(voiceGlow)
+        voiceGlow.shadowOpacity = 0
         stage.addSublayer(dots)
         dots.opacity = 0
         layer?.mask = style == .flow && !compact ? fadeMask : nil
@@ -332,12 +354,13 @@ final class LyricsCanvasNSView: NSView, PulseReceiver {
     private var usesFlow: Bool { style == .flow || style == .beat }
     private var flowCentered: Bool { style == .beat || compact }
     private var flowFont: NSFont {
-        .systemFont(ofSize: (style == .beat ? (compact ? 44 : 50) : (compact ? 40 : 38)) * fontScale, weight: .heavy)
+        fontKind.font((style == .beat ? (compact ? 44 : 50) : (compact ? 40 : 38)) * fontScale, .heavy)
     }
     private var flowWidth: CGFloat { bounds.width - 12 }
     private var flowGap: CGFloat { (style == .beat ? 30 : (compact ? 18 : 24)) * fontScale }
     private var flowAnchor: CGFloat { bounds.height * (compact ? 0.46 : (style == .beat ? 0.44 : 0.40)) }
     private var translationFont: NSFont { .systemFont(ofSize: flowFont.pointSize * 0.53, weight: .semibold) }
+    private func lf(_ size: CGFloat, _ weight: NSFont.Weight) -> NSFont { fontKind.font(size, weight) }
 
     private func translation(_ i: Int) -> String? {
         guard i < translations.count else { return nil }
@@ -486,6 +509,19 @@ final class LyricsCanvasNSView: NSView, PulseReceiver {
             if hover == i, !active { opacity = max(opacity, 0.85) }
             let s: CGFloat = active ? 1 : (style == .beat ? 0.5 : (compact ? 0.6 : 0.9))
 
+            if isNew, !Motion.screenReduced, !compact, style == .flow {
+                // الأسطر تتمايل بهدوء (كل سطر بإيقاع مختلف)
+                let sw = CABasicAnimation(keyPath: "transform.translation.x")
+                sw.fromValue = -2.6 * fontScale
+                sw.toValue = 2.6 * fontScale
+                sw.duration = 3.4 + Double(i % 4) * 0.55
+                sw.autoreverses = true
+                sw.repeatCount = .infinity
+                sw.isAdditive = true
+                sw.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                sw.timeOffset = Double(i) * 0.9
+                fl.layer.add(sw, forKey: "sway")
+            }
             if isNew {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
@@ -502,6 +538,12 @@ final class LyricsCanvasNSView: NSView, PulseReceiver {
             CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeInEaseOut))
             fl.layer.opacity = opacity
             fl.layer.transform = CATransform3DMakeScale(s, s, 1)
+            // عمق: الأسطر البعيدة تتضبب بالتدريج
+            let blur = depthBlur && !active && !compact ? min(CGFloat(abs(d)) * 1.3, 5) : 0
+            if (fl.layer.value(forKey: "blurRadius") as? CGFloat ?? 0) != blur {
+                fl.layer.setValue(blur, forKey: "blurRadius")
+                fl.layer.filters = blur > 0 ? [CIFilter(name: "CIGaussianBlur", parameters: [kCIInputRadiusKey: blur])].compactMap { $0 } : nil
+            }
             for w in fl.words {
                 w.dim.opacity = active ? 0.36 : 1
                 w.bright.opacity = active ? 1 : 0
@@ -520,6 +562,22 @@ final class LyricsCanvasNSView: NSView, PulseReceiver {
             }
         }
         if !(cur >= 0 && !gap) { scheduledLine = nil }
+        // التوهج ورا السطر الحالي
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(animated ? 0.45 : 0)
+        if cur >= 0, !gap, cur < layouts.count {
+            let lay = layouts[cur]
+            let w = flowCentered ? lay.size.width : (lay.frames.map(\.maxX).max() ?? lay.size.width)
+            let x = flowCentered ? bounds.midX - w / 2 : (lay.rtl ? bounds.width - 6 - w : 6)
+            let r = CGRect(x: x, y: centerY(cur) - lay.size.height / 2, width: max(w, 40), height: lay.size.height)
+            voiceGlow.frame = r
+            voiceGlow.shadowPath = CGPath(roundedRect: CGRect(origin: .zero, size: r.size).insetBy(dx: 10, dy: 6),
+                                          cornerWidth: 20, cornerHeight: 20, transform: nil)
+            voiceGlow.shadowColor = accent.cgColor
+        } else {
+            voiceGlow.shadowOpacity = 0
+        }
+        CATransaction.commit()
 
         // نقاط الفترة الموسيقية
         let lay = layouts[scrollIdx]
@@ -539,7 +597,7 @@ final class LyricsCanvasNSView: NSView, PulseReceiver {
         CATransaction.setDisableActions(true)
         l.position.y = y
         CATransaction.commit()
-        guard animated, abs(fromY - y) > 0.5, !Motion.reduced else { l.removeAnimation(forKey: "move"); return }
+        guard animated, abs(fromY - y) > 0.5, !Motion.screenReduced else { l.removeAnimation(forKey: "move"); return }
         let a = CASpringAnimation(keyPath: "position.y")
         a.fromValue = fromY
         a.toValue = y
@@ -570,7 +628,7 @@ final class LyricsCanvasNSView: NSView, PulseReceiver {
             fill.fillMode = .backwards
             w.mask.add(fill, forKey: "fill")
 
-            guard !Motion.reduced else { continue }
+            guard !Motion.screenReduced else { continue }
             let pop = CAKeyframeAnimation(keyPath: "transform.scale")
             pop.values = [1, 1.08, 1.05, 1]
             pop.keyTimes = [0, 0.18, 0.8, 1]
@@ -648,7 +706,7 @@ final class LyricsCanvasNSView: NSView, PulseReceiver {
         o.toValue = toOpacity
         o.duration = min(0.16, duration)
         let tr = CABasicAnimation(keyPath: "transform")
-        tr.fromValue = NSValue(caTransform3D: Motion.reduced ? CATransform3DIdentity : t)
+        tr.fromValue = NSValue(caTransform3D: Motion.screenReduced ? CATransform3DIdentity : t)
         tr.toValue = NSValue(caTransform3D: CATransform3DIdentity)
         tr.duration = duration
         tr.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 1.35, 0.35, 1)
@@ -694,7 +752,7 @@ final class LyricsCanvasNSView: NSView, PulseReceiver {
             chars += t.count + 1
         }
         let blockW = min(bounds.width * 0.9, 660 * fontScale)
-        let ref = NSFont.systemFont(ofSize: 100, weight: .black)
+        let ref = lf(100, .black)
         var sizes: [CGFloat] = rows.map { r in
             let w = r.map { TextLayout.measure(texts[$0], ref).width }.reduce(0, +) + CGFloat(r.count - 1) * 26
             return min(max(100 * blockW / max(w, 1), 30 * fontScale), 132 * fontScale)
@@ -707,7 +765,7 @@ final class LyricsCanvasNSView: NSView, PulseReceiver {
         var y = (bounds.height - total) / 2 - bounds.height * 0.02
         // نوسّط البلوك على عرضه الفعلي (الصفوف ممكن تصغر لو المساحة قصيرة)
         let rowWidths: [CGFloat] = rows.enumerated().map { ri, r in
-            let f = NSFont.systemFont(ofSize: sizes[ri], weight: .black)
+            let f = lf(sizes[ri], .black)
             return r.map { TextLayout.measure(texts[$0], f).width }.reduce(0, +) + sizes[ri] * 0.26 * CGFloat(r.count - 1)
         }
         let actualW = min(rowWidths.max() ?? blockW, bounds.width)
@@ -716,7 +774,7 @@ final class LyricsCanvasNSView: NSView, PulseReceiver {
 
         for (ri, r) in rows.enumerated() {
             let size = sizes[ri]
-            let font = NSFont.systemFont(ofSize: size, weight: .black)
+            let font = lf(size, .black)
             let space = size * 0.26
             let emphasized = rows.count > 1 && size >= biggest * 0.999
             var x = rtl ? blockX + actualW : blockX
@@ -748,12 +806,12 @@ final class LyricsCanvasNSView: NSView, PulseReceiver {
     /// Minimal: كلمة وحدة ضخمة بالنص، تتبدل ويه كل كلمة — والسطر كامل صغير تحتها
     private func buildMinimal(_ line: LyricLine, now: CFTimeInterval, song: Double) -> CALayer {
         let c = CALayer()
-        let ref = NSFont.systemFont(ofSize: 100, weight: .black)
+        let ref = lf(100, .black)
         let cy = bounds.height * 0.42
         for (k, w) in line.words.enumerated() {
             let w100 = TextLayout.measure(w.text, ref).width
             let size = min(176 * fontScale, bounds.width * 0.92 * 100 / max(w100, 1), bounds.height * 0.5)
-            let font = NSFont.systemFont(ofSize: size, weight: .black)
+            let font = lf(size, .black)
             let m = TextLayout.measure(w.text, font)
             let t = text(w.text, font: font, color: .white)
             t.bounds = CGRect(x: 0, y: 0, width: ceil(m.width) + 2, height: ceil(m.height))
@@ -789,8 +847,8 @@ final class LyricsCanvasNSView: NSView, PulseReceiver {
             if rtl { fx = 1 - fx }
             return CGPoint(x: area.minX + area.width * min(max(fx, 0), 1), y: area.minY + area.height * rand.next())
         }
-        let smallFont = NSFont.systemFont(ofSize: 12.5 * fontScale, weight: .semibold)
-        let bigFont = NSFont.systemFont(ofSize: 58 * fontScale, weight: .heavy)
+        let smallFont = lf(12.5 * fontScale, .semibold)
+        let bigFont = lf(58 * fontScale, .heavy)
 
         for (k, w) in line.words.enumerated() {
             let p = pts[k]
@@ -880,29 +938,49 @@ final class LyricsCanvasNSView: NSView, PulseReceiver {
         return c
     }
 
-    // MARK: - الإيقاع (نمط Beat)
+    // MARK: - الإيقاع
 
-    func pulse(bands: [Float], bass: Float, beat: Bool) {
-        guard window != nil, style == .beat, !Motion.reduced, !paused else { return }
+    func groove(_ f: GrooveFrame) {
+        guard window != nil, !Motion.screenReduced, !paused else { return }
         let k = CGFloat(0.4 + intensity * 0.6)
-        CATransaction.begin()
-        CATransaction.setAnimationDuration(0.1)
-        let s = 1 + CGFloat(bass) * 0.075 * k
-        stage.transform = CATransform3DMakeScale(s, s, 1)
-        CATransaction.commit()
-        if beat {
+        // التوهج ورا السطر يقوى ويه صوت المغني
+        if usesFlow, current.map({ $0 >= 0 }) == true, !gap {
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(0.12)
+            voiceGlow.shadowOpacity = min(f.vocal * 0.55 * Float(k), 0.6)
+            CATransaction.commit()
+        }
+        if style == .beat {
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(0.1)
+            let s = 1 + CGFloat(f.bass) * 0.075 * k
+            stage.transform = CATransform3DMakeScale(s, s, 1)
+            CATransaction.commit()
+            if f.beat {
+                let j = CAKeyframeAnimation(keyPath: "transform.translation.y")
+                j.values = [0, -9 * k, 2, 0]
+                j.keyTimes = [0, 0.3, 0.75, 1]
+                j.duration = 0.24
+                stage.add(j, forKey: "jump")
+            }
+        } else if f.beat, f.bass > 0.45 {
+            // السطر الحالي ينط نطة صغيرة ويه البيس
+            let target: CALayer? = usesFlow ? current.flatMap { flowLines[$0]?.layer } : block
+            guard let target else { return }
             let j = CAKeyframeAnimation(keyPath: "transform.translation.y")
-            j.values = [0, -9 * k, 2, 0]
-            j.keyTimes = [0, 0.3, 0.75, 1]
-            j.duration = 0.24
-            stage.add(j, forKey: "jump")
+            j.values = [0, -4 * k * fontScale, 1, 0]
+            j.keyTimes = [0, 0.3, 0.7, 1]
+            j.duration = 0.22
+            j.isAdditive = true
+            target.add(j, forKey: "bounce")
         }
     }
 
-    func pulseEnded() {
+    func grooveEnded() {
         CATransaction.begin()
         CATransaction.setAnimationDuration(0.4)
         stage.transform = CATransform3DIdentity
+        voiceGlow.shadowOpacity = 0
         CATransaction.commit()
     }
 
